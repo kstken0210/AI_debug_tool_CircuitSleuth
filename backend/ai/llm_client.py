@@ -28,6 +28,31 @@ _MODEL_NAME_RE = re.compile(r"\A[A-Za-z0-9._-]{1,80}\Z")
 # Keep LLM timeout strictly below frontend's 8s overall fetch timeout so fallback completes inside budget
 LLM_TIMEOUT_SECONDS = 5.5
 MAX_LLM_RESPONSE_BYTES = 131_072  # 128 KiB cap against oversized/malicious responses
+MAX_LLM_OUTPUT_TOKENS = 1600  # Output token cap applied only to non-reasoning or minimal-thinking models
+MAX_REASONING_OUTPUT_TOKENS = 4096  # Completion token ceiling for OpenAI reasoning models sharing the budget
+
+# Exact verified Gemini model IDs confirmed for each thinkingConfig (unlisted/future models omit thinkingConfig & cap)
+_GEMINI_MINIMAL_THINKING_MODELS: frozenset[str] = frozenset(
+    {
+        "gemini-3-flash-preview",
+        "gemini-3.1-flash-lite",
+        "gemini-3.1-flash-lite-preview",
+        "gemini-3.5-flash",
+        "gemini-3.5-flash-lite",
+    }
+)
+_GEMINI_ZERO_BUDGET_MODELS: frozenset[str] = frozenset({"gemini-2.5-flash"})
+_OPENAI_REASONING_PREFIXES = ("o1", "o3", "o4", "gpt-5")
+
+
+def _gemini_thinking_config(model: str) -> dict[str, Any] | None:
+    """Return a thinkingConfig strictly for exact verified Gemini model IDs, or None otherwise."""
+    model_l = model.lower()
+    if model_l in _GEMINI_MINIMAL_THINKING_MODELS:
+        return {"thinkingLevel": "MINIMAL"}
+    if model_l in _GEMINI_ZERO_BUDGET_MODELS:
+        return {"thinkingBudget": 0}
+    return None
 
 LLM_SYNTHESIS_SCHEMA: dict[str, str] = {
     "diagnosis_summary": "non-empty string in Traditional Chinese (NO percentage confidence)",
@@ -163,14 +188,20 @@ def _call_gemini(
     # Pass API key strictly via x-goog-api-key header (never in URL query string).
     # Use responseJsonSchema so Gemini receives closed additionalProperties=false matching OpenAI.
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    gen_cfg: dict[str, Any] = {
+        "responseMimeType": "application/json",
+        "responseJsonSchema": build_gemini_response_schema(),
+        "temperature": 0.2,
+    }
+    thinking_cfg = _gemini_thinking_config(model)
+    if thinking_cfg is not None:
+        # Minimize hidden thinking tokens on verified Flash models and cap output tokens safely
+        gen_cfg["thinkingConfig"] = thinking_cfg
+        gen_cfg["maxOutputTokens"] = MAX_LLM_OUTPUT_TOKENS
     body = {
         "system_instruction": {"parts": [{"text": prompt["system_prompt"]}]},
         "contents": [{"role": "user", "parts": [{"text": prompt["user_prompt"]}]}],
-        "generationConfig": {
-            "responseMimeType": "application/json",
-            "responseJsonSchema": build_gemini_response_schema(),
-            "temperature": 0.2,
-        },
+        "generationConfig": gen_cfg,
     }
     req = url_request.Request(
         url,
@@ -181,7 +212,25 @@ def _call_gemini(
     with url_request.urlopen(req, timeout=timeout_s) as resp:
         data = _read_bounded_json(resp, deadline_monotonic=deadline_monotonic)
     actual_version = str(data.get("modelVersion") or "") or None
-    return json.loads(data["candidates"][0]["content"]["parts"][0]["text"]), actual_version
+    candidates = data.get("candidates")
+    if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
+        raise ValueError("Gemini response missing candidates")
+    cand = candidates[0]
+    if str(cand.get("finishReason") or "").upper() == "MAX_TOKENS":
+        raise ValueError("Gemini response truncated by MAX_TOKENS")
+    parts = ((cand.get("content") or {}).get("parts")) if isinstance(cand.get("content"), dict) else None
+    text = (
+        "".join(
+            p["text"]
+            for p in parts
+            if isinstance(p, dict) and not p.get("thought") and isinstance(p.get("text"), str)
+        )
+        if isinstance(parts, list)
+        else ""
+    )
+    if not text.strip():
+        raise ValueError("Gemini response missing JSON text content")
+    return json.loads(text), actual_version
 
 
 def _call_openai(
@@ -192,15 +241,21 @@ def _call_openai(
     deadline_monotonic: float | None = None,
 ) -> tuple[Any, str | None]:
     url = "https://api.openai.com/v1/chat/completions"
-    body = {
+    is_reasoning = model.lower().startswith(_OPENAI_REASONING_PREFIXES)
+    body: dict[str, Any] = {
         "model": model,
-        "temperature": 0.2,
         "response_format": build_openai_response_format(),
         "messages": [
             {"role": "system", "content": prompt["system_prompt"]},
             {"role": "user", "content": prompt["user_prompt"]},
         ],
     }
+    if is_reasoning:
+        # OpenAI reasoning models reject custom temperature=0.2 and share max_completion_tokens with reasoning tokens
+        body["max_completion_tokens"] = MAX_REASONING_OUTPUT_TOKENS
+    else:
+        body["temperature"] = 0.2
+        body["max_tokens"] = MAX_LLM_OUTPUT_TOKENS
     req = url_request.Request(
         url,
         data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
@@ -210,7 +265,17 @@ def _call_openai(
     with url_request.urlopen(req, timeout=timeout_s) as resp:
         data = _read_bounded_json(resp, deadline_monotonic=deadline_monotonic)
     actual_version = str(data.get("model") or "") or None
-    return json.loads(data["choices"][0]["message"]["content"]), actual_version
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise ValueError("OpenAI response missing choices")
+    choice = choices[0]
+    if str(choice.get("finish_reason") or "").lower() == "length":
+        raise ValueError("OpenAI response truncated by length limit")
+    msg = choice.get("message") if isinstance(choice.get("message"), dict) else {}
+    content = msg.get("content")
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("OpenAI response missing JSON message content")
+    return json.loads(content), actual_version
 
 
 def synthesize_with_llm_or_fallback(

@@ -417,13 +417,62 @@ def test_provider_wire_bytes_carry_strict_5key_schema_and_survive_429_disconnect
     assert isinstance(res_gem["latency_ms"], int)
     gem_wire = captured_bodies[-1]
     assert gem_wire["generationConfig"]["responseMimeType"] == "application/json"
+    assert gem_wire["generationConfig"]["maxOutputTokens"] == 1600
+    assert gem_wire["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "MINIMAL"}
     gem_js = gem_wire["generationConfig"]["responseJsonSchema"]
     assert gem_js["additionalProperties"] is False
     assert set(gem_js["required"]) == ALLOWED_LLM_TOP_KEYS
     for nested_arr in ("what_if_causal_chain", "recommended_actions", "follow_up_questions"):
         assert gem_js["properties"][nested_arr]["items"]["additionalProperties"] is False
 
-    # 2. OpenAI wire check: response_format.type == json_schema, strict == True, closed nested objects
+    # 1b. Capability-verified Gemini models: 3.1-flash-lite & 3-flash-preview get MINIMAL+1600; 2.5-flash gets budget=0+1600;
+    #     3.8-flash and Pro models MUST omit thinkingConfig and maxOutputTokens so incompatible MINIMAL or thinking starvation never occurs
+    for minimal_model in ("gemini-3.1-flash-lite", "gemini-3-flash-preview"):
+        monkeypatch.setenv("CIRCUITSLEUTH_LLM_MODEL", minimal_model)
+        assert synthesize_with_llm_or_fallback(
+            outbound_context=base_ctx,
+            rag_chunks=[],
+            deterministic_findings=_fail_findings(),
+            valid_evidence_ids={"E01", "E02"},
+            current_layer=2,
+            allow_pullup_modification=False,
+        )["execution_mode"] == "LIVE_API_VERIFIED"
+        assert captured_bodies[-1]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "MINIMAL"}
+        assert captured_bodies[-1]["generationConfig"]["maxOutputTokens"] == 1600
+
+    monkeypatch.setenv("CIRCUITSLEUTH_LLM_MODEL", "gemini-2.5-flash")
+    assert synthesize_with_llm_or_fallback(
+        outbound_context=base_ctx,
+        rag_chunks=[],
+        deterministic_findings=_fail_findings(),
+        valid_evidence_ids={"E01", "E02"},
+        current_layer=2,
+        allow_pullup_modification=False,
+    )["execution_mode"] == "LIVE_API_VERIFIED"
+    assert captured_bodies[-1]["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 0}
+    assert captured_bodies[-1]["generationConfig"]["maxOutputTokens"] == 1600
+
+    for default_thinking_model in (
+        "gemini-2.5-flash-lite",
+        "gemini-3.5-flash-future",
+        "gemini-3.8-flash",
+        "gemini-3.1-pro-preview",
+        "gemini-2.5-pro",
+    ):
+        monkeypatch.setenv("CIRCUITSLEUTH_LLM_MODEL", default_thinking_model)
+        assert synthesize_with_llm_or_fallback(
+            outbound_context=base_ctx,
+            rag_chunks=[],
+            deterministic_findings=_fail_findings(),
+            valid_evidence_ids={"E01", "E02"},
+            current_layer=2,
+            allow_pullup_modification=False,
+        )["execution_mode"] == "LIVE_API_VERIFIED"
+        assert "thinkingConfig" not in captured_bodies[-1]["generationConfig"]
+        assert "maxOutputTokens" not in captured_bodies[-1]["generationConfig"]
+    monkeypatch.delenv("CIRCUITSLEUTH_LLM_MODEL", raising=False)
+
+    # 2. OpenAI wire check: gpt-4o-mini gets temperature=0.2 + max_tokens=1600; gpt-5 reasoning model omits temperature & gets max_completion_tokens=4096
     monkeypatch.setenv("CIRCUITSLEUTH_LLM_PROVIDER", "openai")
     res_oa = synthesize_with_llm_or_fallback(
         outbound_context=base_ctx,
@@ -436,6 +485,87 @@ def test_provider_wire_bytes_carry_strict_5key_schema_and_survive_429_disconnect
     assert res_oa["execution_mode"] == "LIVE_API_VERIFIED"
     assert res_oa["actual_model_version"] == "gpt-4o-mini-2024-07-18"
     oa_wire = captured_bodies[-1]
+    assert oa_wire["temperature"] == 0.2
+    assert oa_wire["max_tokens"] == 1600
+
+    monkeypatch.setenv("CIRCUITSLEUTH_LLM_MODEL", "gpt-5")
+    assert synthesize_with_llm_or_fallback(
+        outbound_context=base_ctx,
+        rag_chunks=[],
+        deterministic_findings=_fail_findings(),
+        valid_evidence_ids={"E01", "E02"},
+        current_layer=2,
+        allow_pullup_modification=False,
+    )["execution_mode"] == "LIVE_API_VERIFIED"
+    oa_r_wire = captured_bodies[-1]
+    assert "temperature" not in oa_r_wire and "max_tokens" not in oa_r_wire
+    assert oa_r_wire["max_completion_tokens"] == 4096
+    monkeypatch.delenv("CIRCUITSLEUTH_LLM_MODEL", raising=False)
+
+    # 2b. Explicit MAX_TOKENS (Gemini) and finish_reason=='length' (OpenAI) MUST fall back cleanly with explicit ValueError note
+    monkeypatch.setenv("CIRCUITSLEUTH_LLM_PROVIDER", "gemini")
+    max_tok_gem = json.dumps(
+        {"modelVersion": "gemini-3.5-flash-lite-001", "candidates": [{"finishReason": "MAX_TOKENS", "content": {"parts": [{"text": '{"diagnosis_summary": "cut'}]}}]}
+    ).encode("utf-8")
+    monkeypatch.setattr(url_request, "urlopen", lambda req, timeout=5.5: _FakeResp(max_tok_gem))
+    fb_max_gem = synthesize_with_llm_or_fallback(
+        outbound_context=base_ctx,
+        rag_chunks=[],
+        deterministic_findings=_fail_findings(),
+        valid_evidence_ids={"E01", "E02"},
+        current_layer=2,
+        allow_pullup_modification=False,
+    )
+    assert fb_max_gem["execution_mode"] == "OFFLINE_DETERMINISTIC_FALLBACK" and fb_max_gem["llm_override"] is None
+    assert any("ValueError" in n for n in fb_max_gem["validator_notes"])
+
+    monkeypatch.setenv("CIRCUITSLEUTH_LLM_PROVIDER", "openai")
+    len_oa = json.dumps(
+        {"model": "gpt-4o-mini-2024-07-18", "choices": [{"finish_reason": "length", "message": {"content": '{"diagnosis_summary": "cut'}}]}
+    ).encode("utf-8")
+    monkeypatch.setattr(url_request, "urlopen", lambda req, timeout=5.5: _FakeResp(len_oa))
+    fb_len_oa = synthesize_with_llm_or_fallback(
+        outbound_context=base_ctx,
+        rag_chunks=[],
+        deterministic_findings=_fail_findings(),
+        valid_evidence_ids={"E01", "E02"},
+        current_layer=2,
+        allow_pullup_modification=False,
+    )
+    assert fb_len_oa["execution_mode"] == "OFFLINE_DETERMINISTIC_FALLBACK" and fb_len_oa["llm_override"] is None
+    assert any("ValueError" in n for n in fb_len_oa["validator_notes"])
+
+    # 2c. Gemini multi-part response with leading thought part MUST ignore thought part and parse JSON answer part
+    monkeypatch.setenv("CIRCUITSLEUTH_LLM_PROVIDER", "gemini")
+    thought_plus_json = json.dumps(
+        {
+            "modelVersion": "gemini-3.8-flash-001",
+            "candidates": [
+                {
+                    "finishReason": "STOP",
+                    "content": {
+                        "parts": [
+                            {"thought": True, "text": "Internal reasoning trace..."},
+                            {"text": json.dumps(_valid_candidate(), ensure_ascii=False)},
+                        ]
+                    },
+                }
+            ],
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    monkeypatch.setattr(url_request, "urlopen", lambda req, timeout=5.5: _FakeResp(thought_plus_json))
+    res_thought = synthesize_with_llm_or_fallback(
+        outbound_context=base_ctx,
+        rag_chunks=[],
+        deterministic_findings=_fail_findings(),
+        valid_evidence_ids={"E01", "E02"},
+        current_layer=2,
+        allow_pullup_modification=False,
+    )
+    assert res_thought["execution_mode"] == "LIVE_API_VERIFIED"
+    monkeypatch.setenv("CIRCUITSLEUTH_LLM_PROVIDER", "openai")
+    monkeypatch.setattr(url_request, "urlopen", _capture_urlopen)
     assert oa_wire["response_format"]["type"] == "json_schema"
     assert oa_wire["response_format"]["json_schema"]["strict"] is True
     oa_js = oa_wire["response_format"]["json_schema"]["schema"]
