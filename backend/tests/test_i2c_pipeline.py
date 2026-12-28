@@ -490,7 +490,9 @@ def test_malformed_csv_netlist_and_optional_rag_index_guard(monkeypatch: pytest.
         ],
     )
     info = analyze_waveform_metrics(wf_summary)
-    assert info["rise_time_um10204_ns"] == 4700.0
+    # Unit conversion ('4.7 us' -> 4700.0 ns) preserved in summary metric, while sample-less I2C UM10204 stays None (PENDING)
+    assert info["rise_time_10_90_ns"] == 4700.0
+    assert info["rise_time_um10204_ns"] is None
     assert info["decoded_addr"] == "0x77" and info["decoded_ack"] == "NACK"
 
     rep_bad_nl, _ = run_project_analysis(_base_i2c_project(I2C_FAULT_CODE, netlist_json="{not valid json"))

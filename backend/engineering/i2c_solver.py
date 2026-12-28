@@ -51,12 +51,18 @@ def can_authorize_pullup_modification(
         return True
     if current_layer < 2:
         return False
-    if onboard_pullup_confirmed == "yes":
+    # Require explicit confirmation that no conflicting onboard pull-ups exist before authorizing hardware changes
+    if onboard_pullup_confirmed != "no":
         return False
 
+    # Require explicit VDD, zero pin-net conflicts, complete SDA+SCL pull-up topology, and confirmed populated+ohm state on BOTH lines
     has_verified_topology = bool(
         circuit_info.get("has_netlist")
+        and circuit_info.get("vcc_explicit") is True
+        and not circuit_info.get("has_pin_net_conflict", False)
         and circuit_info.get("has_i2c_pullup_topology")
+        and circuit_info.get("sda_pullup_complete") is True
+        and circuit_info.get("scl_pullup_complete") is True
         and (circuit_info.get("pullup_ohm") is not None or circuit_info.get("pullup_populated") is False)
     )
     if not has_verified_topology:
@@ -429,6 +435,7 @@ def _evaluate_i2c_state(
         "wf_addr": wf_addr,
         "wf_ack": wf_ack,
         "allow_pullup_mod": allow_pullup_mod,
+        "onboard_pullup_confirmed": onboard_pullup_confirmed,
         "has_layer3": has_layer3,
     }
 
@@ -551,7 +558,15 @@ def _build_i2c_narrative(state: dict[str, Any], code_info: dict[str, Any], circu
                     effect=(
                         f"UM10204 (0.3–0.7 VDD) 實測上升時間達 {wf_rise_um_ns:g} ns"
                         if wf_rise_um_ns is not None
-                        else f"理論上升時間高達 {theo_tr_ns:g} ns"
+                        else (
+                            "SDA 實測高電平峰值未達 0.7 VDD 邏輯高電平門檻"
+                            if state["failed_vih"]
+                            else (
+                                f"理論上升時間高達 {theo_tr_ns:g} ns"
+                                if theo_tr_ns is not None
+                                else "I2C 上升沿時序不符 UM10204 規範"
+                            )
+                        )
                     ),
                     consequence=f"違反 NXP UM10204 {mode_label} ≤ {spec_limit_ns:g} ns 時序規範",
                     severity="high" if state["has_layer3"] else "medium",
@@ -574,10 +589,24 @@ def _build_i2c_narrative(state: dict[str, Any], code_info: dict[str, Any], circu
                         priority=len(actions) + 1,
                         domain="measurement",
                         action="先確認感測器模組是否已有內建板載上拉電阻並核對實際線路與等效阻抗，確認前暫停修改硬體",
-                        rationale="安全門檻：未確認完整上拉拓撲或已知存在板載上拉時，禁止直接建議並聯／改接電阻。",
+                        rationale="安全門檻：未明確確認無板載上拉（onboard_pullup_confirmed=no）或未驗完上拉拓撲與 I_OL ≤ 3 mA 前，禁止直接建議並聯／改接電阻。",
                         evidence_ids=[eid for eid in (ev_circuit, ev_wf, ev_ds) if eid],
                     )
                 )
+                if state["onboard_pullup_confirmed"] == "unknown":
+                    questions.append(
+                        FollowUpQuestion(
+                            id="q_onboard_pullup",
+                            question="請確認感測器模組（如 BME280 分線板）是否已有內建板載上拉電阻？",
+                            why_needed="安全門檻需先確認無衝突板載上拉電阻且並聯後 I_OL ≤ 3 mA，才能建議修改或切換 4.7 kΩ 上拉。",
+                            suggested_options=[
+                                "已確認無板載上拉（onboard_pullup=no）",
+                                "模組已有板載上拉（onboard_pullup=yes）",
+                                "尚未確認，需先斷電量測",
+                            ],
+                            target_layer=3,
+                        )
+                    )
 
         if current_layer == 2:
             missing.append("TP1 (SDA) / TP2 (SCL) 實測示波器波形 CSV")

@@ -12,9 +12,10 @@ import time
 from typing import Any
 
 from ai.llm_client import synthesize_with_llm_or_fallback
-from analyzers.circuit_analyzer import analyze_circuit
+from analyzers.circuit_analyzer import analyze_circuit, extract_parsed_netlist, normalize_hardware_files
 from analyzers.code_analyzer import ESP32_INPUT_ONLY_GPIOS, analyze_firmware
 from analyzers.measurement_analyzer import analyze_waveform_metrics
+from analyzers.redactor import redact_sensitive_text
 from context.builder import build_outbound_deidentified_context
 from context.schemas import (
     DiagnosisReport,
@@ -25,6 +26,7 @@ from context.schemas import (
     UniversalWaveform,
     WhatIfCausalItem,
 )
+from engineering.circuit_graph import build_circuit_graph
 from engineering.domain_solvers import (
     solve_can_zone_c,
     solve_generic_case,
@@ -48,7 +50,7 @@ def run_project_analysis(project: dict[str, Any]) -> tuple[DiagnosisReport, dict
     project_id = project["project_id"]
     symptom = str(project.get("symptom", ""))
     fw_files = [FirmwareFileInput.model_validate(f) for f in project.get("firmware_files", [])]
-    hw_files = [HardwareFilePayload.model_validate(h) for h in project.get("hardware_files", [])]
+    hw_files = normalize_hardware_files(project.get("hardware_files", []))
     manual_meas = list(project.get("manual_measurements", []))
     qa_answers = dict(project.get("qa_answers", {}))
     netlist_json = project.get("netlist_json")
@@ -56,16 +58,23 @@ def run_project_analysis(project: dict[str, Any]) -> tuple[DiagnosisReport, dict
     wf_raw = project.get("waveform")
     waveform = UniversalWaveform.model_validate(wf_raw) if isinstance(wf_raw, dict) else None
 
-    # Step A: Deterministic Analyzers (Code + Circuit + Waveform)
+    # Step A: Deterministic Analyzers (Code + single-parse Circuit + domain-aligned Waveform)
     code_info = analyze_firmware(fw_files, symptom=symptom)
+    parsed_nl_tuple = extract_parsed_netlist(hw_files, netlist_json)
     circuit_info = analyze_circuit(
         hardware_files=hw_files,
         netlist_json=netlist_json,
         qa_answers=qa_answers,
+        parsed_netlist=parsed_nl_tuple,
     )
-    waveform_info = analyze_waveform_metrics(waveform, vdd_v=float(circuit_info.get("vcc_v") or 3.3))
+    waveform_info = analyze_waveform_metrics(
+        waveform,
+        vdd_v=float(circuit_info.get("vcc_v") or 3.3),
+        domain_hint=code_info["domain"],
+    )
     warnings = (
         list(project.get("redaction_warnings", []))
+        + list(project.get("hardware_warnings", []))
         + list(code_info["warnings"])
         + list(circuit_info["warnings"])
         + list(project.get("waveform_warnings", []))
@@ -117,6 +126,27 @@ def run_project_analysis(project: dict[str, Any]) -> tuple[DiagnosisReport, dict
 
     evidence_items = solved["evidence_items"]
     findings = solved["deterministic_findings"]
+
+    # Optional circuit_graph must never break core diagnosis with HTTP 500; omit cleanly with traceable debug error
+    circuit_graph = None
+    circuit_graph_error: str | None = None
+    try:
+        circuit_graph = build_circuit_graph(
+            netlist_obj=parsed_nl_tuple[0],
+            circuit_info=circuit_info,
+            deterministic_findings=findings,
+            evidence_items=evidence_items,
+            hotspot_map=project.get("hotspot_map"),
+            confirmed_hotspots=project.get("confirmed_hotspots"),
+        )
+    except Exception as exc:
+        circuit_graph = None
+        # Redact the full exception string BEFORE truncating so multi-line PEM blocks/tokens spanning the 240-char boundary are masked
+        safe_exc_msg = redact_sensitive_text(str(exc)).text[:240]
+        circuit_graph_error = f"{type(exc).__name__}: {safe_exc_msg}" if safe_exc_msg else type(exc).__name__
+        warnings.append(
+            f"網表拓撲無法建立可靠電路圖（{type(exc).__name__}），已依 Round 1 規則略過可選 circuit_graph 並維持診斷輸出。"
+        )
 
     # Shared single-source-of-truth pull-up safety gate for BOTH offline solver and LLM output validator
     allow_pullup_mod = can_authorize_pullup_modification(
@@ -172,7 +202,19 @@ def run_project_analysis(project: dict[str, Any]) -> tuple[DiagnosisReport, dict
     causal_chain = solved["what_if_causal_chain"]
     actions = solved["recommended_actions"]
     missing_info = solved["missing_information"]
-    follow_ups = solved["follow_up_questions"]
+    det_follow_ups = list(solved["follow_up_questions"])
+    follow_ups = list(det_follow_ups)
+
+    # Authoritative deterministic safety/upload follow-ups MUST override any same-ID LLM question verbatim
+    mandatory_det_fqs: dict[str, FollowUpQuestion] = {}
+    for det_fq in det_follow_ups:
+        if det_fq.id.startswith(("q_onboard", "q_upload")):
+            mandatory_det_fqs[det_fq.id] = det_fq
+    for raw_fq in project.get("hardware_follow_ups", []):
+        if isinstance(raw_fq, dict):
+            fq_obj = FollowUpQuestion.model_validate(raw_fq)
+            if fq_obj.id.startswith(("q_onboard", "q_upload")):
+                mandatory_det_fqs.setdefault(fq_obj.id, fq_obj)
 
     if llm_res["llm_override"] is not None:
         ov = llm_res["llm_override"]
@@ -180,7 +222,18 @@ def run_project_analysis(project: dict[str, Any]) -> tuple[DiagnosisReport, dict
         causal_chain = [WhatIfCausalItem.model_validate(item) for item in ov["what_if_causal_chain"]]
         actions = [RecommendedAction.model_validate(item) for item in ov["recommended_actions"]]
         missing_info = list(ov["missing_information"])
-        follow_ups = [FollowUpQuestion.model_validate(item) for item in ov["follow_up_questions"]]
+        llm_fqs = [FollowUpQuestion.model_validate(item) for item in ov["follow_up_questions"]]
+        follow_ups = [fq for fq in llm_fqs if fq.id not in mandatory_det_fqs]
+        follow_ups.extend(mandatory_det_fqs.values())
+
+    # Append any remaining hardware follow-ups without duplicating existing IDs
+    existing_fq_ids = {fq.id for fq in follow_ups}
+    for raw_fq in project.get("hardware_follow_ups", []):
+        if isinstance(raw_fq, dict):
+            fq_obj = FollowUpQuestion.model_validate(raw_fq)
+            if fq_obj.id not in existing_fq_ids:
+                existing_fq_ids.add(fq_obj.id)
+                follow_ups.append(fq_obj)
 
     report = DiagnosisReport(
         project_id=project_id,
@@ -191,6 +244,7 @@ def run_project_analysis(project: dict[str, Any]) -> tuple[DiagnosisReport, dict
         evidence_items=evidence_items,
         deterministic_findings=findings,
         extracted_code_params=code_info["extracted_code_params"],
+        circuit_graph=circuit_graph,
         diagnosis_summary=diagnosis_summary,
         what_if_causal_chain=causal_chain,
         recommended_actions=actions,
@@ -206,8 +260,11 @@ def run_project_analysis(project: dict[str, Any]) -> tuple[DiagnosisReport, dict
         "execution_mode": llm_res["execution_mode"],
         "provider": llm_res["provider"],
         "model": llm_res["model"],
+        "actual_model_version": llm_res.get("actual_model_version"),
+        "latency_ms": llm_res.get("latency_ms"),
         "validator_passed": llm_res["validator_passed"],
         "validator_notes": llm_res["validator_notes"],
+        "circuit_graph_error": circuit_graph_error,
         "outbound_deidentified_input": outbound_ctx,
         "rag_hits": rag_chunks,
         "assembled_prompt": llm_res["assembled_prompt"],

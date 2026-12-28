@@ -8,10 +8,16 @@
 from __future__ import annotations
 
 from typing import Any, Literal, Union
-from pydantic import BaseModel, ConfigDict, Field
+import re
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+_PLAIN_TEXT_FORBIDDEN_RE = re.compile(r"[\x00-\x1f\x7f<>]")
+_HOTSPOT_ID_PATTERN = r"\A[A-Za-z0-9._-]{1,64}\z"
 
 EvidenceCategory = Literal["confirmed_fact", "derived_result", "hypothesis", "unknown"]
 EvidenceStrength = Literal["High", "Medium", "Low"]
+HardwareParseStatus = Literal["parsed", "indexed", "archived", "unsupported", "unparsed"]
+CircuitGraphStatus = Literal["ok", "warn", "fail", "neutral"]
 SourceType = Literal[
     "code",
     "circuit",
@@ -105,6 +111,84 @@ class ExtractedCodeParam(BaseModel):
     line: int | None = None
 
 
+class CircuitGraphNode(BaseModel):
+    id: str = Field(min_length=1, max_length=120)
+    ref: str = Field(min_length=1, max_length=64)
+    label: str = Field(min_length=1, max_length=160)
+    part: str = Field(default="", max_length=120)
+    category: str = Field(default="unknown", max_length=64)
+    status: CircuitGraphStatus = "neutral"
+    hotspot_id: str | None = Field(default=None, pattern=_HOTSPOT_ID_PATTERN)
+
+    @field_validator("ref", "label", "part", "category")
+    @classmethod
+    def _reject_html_or_ctrl(cls, val: str) -> str:
+        if _PLAIN_TEXT_FORBIDDEN_RE.search(val):
+            raise ValueError("circuit_graph text fields must be plain text without HTML angle brackets or control chars")
+        return val
+
+
+class CircuitGraphNet(BaseModel):
+    id: str = Field(min_length=1, max_length=120)
+    name: str = Field(min_length=1, max_length=120)
+    status: CircuitGraphStatus = "neutral"
+    hotspot_id: str | None = Field(default=None, pattern=_HOTSPOT_ID_PATTERN)
+
+    @field_validator("name")
+    @classmethod
+    def _reject_html_or_ctrl(cls, val: str) -> str:
+        if _PLAIN_TEXT_FORBIDDEN_RE.search(val):
+            raise ValueError("circuit_graph net name must be plain text without HTML angle brackets or control chars")
+        return val
+
+
+class CircuitGraphEdge(BaseModel):
+    id: str = Field(min_length=1, max_length=160)
+    node_id: str = Field(min_length=1, max_length=120)
+    pin: str = Field(min_length=1, max_length=64)
+    net_id: str = Field(min_length=1, max_length=120)
+    status: CircuitGraphStatus = "neutral"
+
+
+class CircuitGraph(BaseModel):
+    """Deterministic pin-to-net topology graph derived strictly from netlist.json."""
+
+    completeness: Literal["complete", "partial", "truncated"]
+    source: Literal["netlist_json"] = "netlist_json"
+    nodes: list[CircuitGraphNode]
+    nets: list[CircuitGraphNet]
+    edges: list[CircuitGraphEdge]
+    fault_node_ids: list[str] = Field(default_factory=list)
+    fault_net_ids: list[str] = Field(default_factory=list)
+    evidence_ids: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_referential_integrity(self) -> "CircuitGraph":
+        node_ids = [n.id for n in self.nodes]
+        net_ids = [n.id for n in self.nets]
+        edge_ids = [e.id for e in self.edges]
+        if len(set(node_ids)) != len(node_ids):
+            raise ValueError("Duplicate circuit_graph node.id detected")
+        if len(set(net_ids)) != len(net_ids):
+            raise ValueError("Duplicate circuit_graph net.id detected")
+        if len(set(edge_ids)) != len(edge_ids):
+            raise ValueError("Duplicate circuit_graph edge.id detected")
+        node_set = set(node_ids)
+        net_set = set(net_ids)
+        for edge in self.edges:
+            if edge.node_id not in node_set:
+                raise ValueError(f"circuit_graph edge references unknown node_id '{edge.node_id}'")
+            if edge.net_id not in net_set:
+                raise ValueError(f"circuit_graph edge references unknown net_id '{edge.net_id}'")
+        for nid in self.fault_node_ids:
+            if nid not in node_set:
+                raise ValueError(f"circuit_graph fault_node_ids references unknown node '{nid}'")
+        for net_id in self.fault_net_ids:
+            if net_id not in net_set:
+                raise ValueError(f"circuit_graph fault_net_ids references unknown net '{net_id}'")
+        return self
+
+
 class DiagnosisReport(BaseModel):
     """Exact DiagnosisReport contract consumed by frontend/src/services/apiClient.ts."""
 
@@ -116,6 +200,7 @@ class DiagnosisReport(BaseModel):
     evidence_items: list[EvidenceItem]
     deterministic_findings: list[DeterministicFinding]
     extracted_code_params: list[ExtractedCodeParam] = Field(default_factory=list)
+    circuit_graph: CircuitGraph | None = None
     diagnosis_summary: str = Field(min_length=1, max_length=2400)
     what_if_causal_chain: list[WhatIfCausalItem] = Field(default_factory=list)
     recommended_actions: list[RecommendedAction] = Field(default_factory=list)
@@ -124,6 +209,15 @@ class DiagnosisReport(BaseModel):
     warnings: list[str] = Field(default_factory=list)
     updated_at: str
     mode: Literal["mock", "live"] = "live"
+
+    @model_validator(mode="after")
+    def _validate_circuit_graph_evidence_refs(self) -> "DiagnosisReport":
+        if self.circuit_graph is not None:
+            valid_ev = {ev.id for ev in self.evidence_items}
+            dangling = [eid for eid in self.circuit_graph.evidence_ids if eid not in valid_ev]
+            if dangling:
+                raise ValueError(f"circuit_graph.evidence_ids references unknown evidence items: {dangling}")
+        return self
 
 
 class WaveformChannel(BaseModel):
@@ -188,6 +282,7 @@ class HardwareFilePayload(BaseModel):
     name: str = Field(min_length=1, max_length=240)
     kind: str = Field(default="netlist", max_length=40)
     content: str | None = Field(default=None, max_length=300_000)
+    parse_status: HardwareParseStatus | None = None
 
 
 class ManualMeasurementInput(BaseModel):
@@ -231,3 +326,5 @@ class EvidenceUpdateRequest(BaseModel):
     waveform_filename: str = Field(default="waveform.csv", max_length=240)
     waveform_summary: UniversalWaveform | None = None
     onboard_pullup_confirmed: Literal["yes", "no", "unknown"] | None = None
+    hotspot_map: dict[str, str] | None = None
+    confirmed_hotspots: list[str] | None = None

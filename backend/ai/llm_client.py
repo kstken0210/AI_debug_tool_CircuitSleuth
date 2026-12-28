@@ -7,16 +7,19 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 from pathlib import Path
 import re
+import threading
 import time
 from typing import Any
 from urllib import error as url_error
 from urllib import request as url_request
 
 from ai.output_validator import validate_llm_synthesis
+from ai.synthesis_schema import build_gemini_response_schema, build_openai_response_format
 from context.builder import OutboundDeidentifiedContext
 from context.schemas import DeterministicFinding
 
@@ -40,7 +43,7 @@ def get_llm_runtime_status() -> dict[str, Any]:
     provider = (os.environ.get("CIRCUITSLEUTH_LLM_PROVIDER") or "gemini").strip().lower()
     if provider not in ("gemini", "openai"):
         provider = "gemini"
-    default_model = "gemini-2.5-flash" if provider == "gemini" else "gpt-4o-mini"
+    default_model = "gemini-3.5-flash-lite" if provider == "gemini" else "gpt-4o-mini"
     raw_model = (os.environ.get("CIRCUITSLEUTH_LLM_MODEL") or default_model).strip()
     model = raw_model if _MODEL_NAME_RE.fullmatch(raw_model) else default_model
     key_configured = bool((os.environ.get("CIRCUITSLEUTH_API_KEY") or "").strip())
@@ -103,15 +106,51 @@ def build_diagnosis_prompt(
 
 
 def _read_bounded_json(resp: Any, deadline_monotonic: float | None = None) -> dict[str, Any]:
-    raw = resp.read(MAX_LLM_RESPONSE_BYTES + 1)
+    """Read bounded JSON in chunks, checking wall-clock deadline continuously."""
+    chunks: list[bytes] = []
+    total = 0
+    chunk_size = 4096
+    while True:
+        if deadline_monotonic is not None and time.monotonic() > deadline_monotonic:
+            raise TimeoutError("LLM response read exceeded shared request deadline")
+        remaining_bytes = (MAX_LLM_RESPONSE_BYTES + 1) - total
+        if remaining_bytes <= 0:
+            raise ValueError(f"LLM HTTP response exceeded {MAX_LLM_RESPONSE_BYTES} byte limit")
+        part = resp.read(min(chunk_size, remaining_bytes))
+        if not part:
+            break
+        chunks.append(part)
+        total += len(part)
+        if total > MAX_LLM_RESPONSE_BYTES:
+            raise ValueError(f"LLM HTTP response exceeded {MAX_LLM_RESPONSE_BYTES} byte limit")
     if deadline_monotonic is not None and time.monotonic() > deadline_monotonic:
         raise TimeoutError("LLM response read exceeded shared request deadline")
-    if len(raw) > MAX_LLM_RESPONSE_BYTES:
-        raise ValueError(f"LLM HTTP response exceeded {MAX_LLM_RESPONSE_BYTES} byte limit")
+    raw = b"".join(chunks)
     parsed = json.loads(raw.decode("utf-8"))
     if not isinstance(parsed, dict):
         raise ValueError("LLM envelope must be a JSON object")
     return parsed
+
+
+def _run_with_hard_deadline(fn: Any, *, timeout_s: float) -> Any:
+    """Enforce wall-clock deadline even if an underlying socket read blocks past socket timeout."""
+    result_box: dict[str, Any] = {}
+    error_box: dict[str, BaseException] = {}
+
+    def _worker() -> None:
+        try:
+            result_box["value"] = fn()
+        except BaseException as exc:  # noqa: BLE001
+            error_box["exc"] = exc
+
+    worker = threading.Thread(target=_worker, daemon=True)
+    worker.start()
+    worker.join(timeout=max(0.05, timeout_s))
+    if worker.is_alive():
+        raise TimeoutError(f"LLM HTTP I/O exceeded hard wall-clock budget ({timeout_s:.2f}s)")
+    if "exc" in error_box:
+        raise error_box["exc"]
+    return result_box["value"]
 
 
 def _call_gemini(
@@ -120,13 +159,18 @@ def _call_gemini(
     prompt: dict[str, Any],
     timeout_s: float,
     deadline_monotonic: float | None = None,
-) -> Any:
+) -> tuple[Any, str | None]:
     # Pass API key strictly via x-goog-api-key header (never in URL query string).
+    # Use responseJsonSchema so Gemini receives closed additionalProperties=false matching OpenAI.
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     body = {
         "system_instruction": {"parts": [{"text": prompt["system_prompt"]}]},
         "contents": [{"role": "user", "parts": [{"text": prompt["user_prompt"]}]}],
-        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2},
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "responseJsonSchema": build_gemini_response_schema(),
+            "temperature": 0.2,
+        },
     }
     req = url_request.Request(
         url,
@@ -136,7 +180,8 @@ def _call_gemini(
     )
     with url_request.urlopen(req, timeout=timeout_s) as resp:
         data = _read_bounded_json(resp, deadline_monotonic=deadline_monotonic)
-    return json.loads(data["candidates"][0]["content"]["parts"][0]["text"])
+    actual_version = str(data.get("modelVersion") or "") or None
+    return json.loads(data["candidates"][0]["content"]["parts"][0]["text"]), actual_version
 
 
 def _call_openai(
@@ -145,12 +190,12 @@ def _call_openai(
     prompt: dict[str, Any],
     timeout_s: float,
     deadline_monotonic: float | None = None,
-) -> Any:
+) -> tuple[Any, str | None]:
     url = "https://api.openai.com/v1/chat/completions"
     body = {
         "model": model,
         "temperature": 0.2,
-        "response_format": {"type": "json_object"},
+        "response_format": build_openai_response_format(),
         "messages": [
             {"role": "system", "content": prompt["system_prompt"]},
             {"role": "user", "content": prompt["user_prompt"]},
@@ -164,7 +209,8 @@ def _call_openai(
     )
     with url_request.urlopen(req, timeout=timeout_s) as resp:
         data = _read_bounded_json(resp, deadline_monotonic=deadline_monotonic)
-    return json.loads(data["choices"][0]["message"]["content"])
+    actual_version = str(data.get("model") or "") or None
+    return json.loads(data["choices"][0]["message"]["content"]), actual_version
 
 
 def synthesize_with_llm_or_fallback(
@@ -182,6 +228,8 @@ def synthesize_with_llm_or_fallback(
     rt = get_llm_runtime_status()
     api_key = (os.environ.get("CIRCUITSLEUTH_API_KEY") or "").strip()
 
+    actual_model_version: str | None = None
+    call_started = time.monotonic()
     if rt["ready_for_live_api"] and api_key:
         effective_timeout = LLM_TIMEOUT_SECONDS
         if deadline_monotonic is not None:
@@ -191,6 +239,8 @@ def synthesize_with_llm_or_fallback(
                     "execution_mode": "OFFLINE_DETERMINISTIC_FALLBACK",
                     "provider": rt["provider"],
                     "model": rt["model"],
+                    "actual_model_version": None,
+                    "latency_ms": 0,
                     "validator_passed": True,
                     "validator_notes": ["剩餘請求時間預算不足，已直接回退確定性結果以確保低於前端 8s 逾時。"],
                     "assembled_prompt": prompt,
@@ -198,11 +248,12 @@ def synthesize_with_llm_or_fallback(
                 }
             effective_timeout = min(LLM_TIMEOUT_SECONDS, remaining)
         try:
-            raw_json = (
-                _call_gemini(api_key, rt["model"], prompt, effective_timeout, deadline_monotonic=deadline_monotonic)
+            call_fn = (
+                (lambda: _call_gemini(api_key, rt["model"], prompt, effective_timeout, deadline_monotonic=deadline_monotonic))
                 if rt["provider"] == "gemini"
-                else _call_openai(api_key, rt["model"], prompt, effective_timeout, deadline_monotonic=deadline_monotonic)
+                else (lambda: _call_openai(api_key, rt["model"], prompt, effective_timeout, deadline_monotonic=deadline_monotonic))
             )
+            raw_json, actual_model_version = _run_with_hard_deadline(call_fn, timeout_s=effective_timeout)
             if deadline_monotonic is not None and time.monotonic() > deadline_monotonic:
                 raise TimeoutError("Shared request deadline exceeded before adopting LLM output")
             ok, errs = validate_llm_synthesis(
@@ -212,11 +263,14 @@ def synthesize_with_llm_or_fallback(
                 current_layer=current_layer,
                 allow_pullup_modification=allow_pullup_modification,
             )
+            elapsed_ms = max(0, int((time.monotonic() - call_started) * 1000))
             if ok and (deadline_monotonic is None or time.monotonic() <= deadline_monotonic):
                 return {
                     "execution_mode": "LIVE_API_VERIFIED",
                     "provider": rt["provider"],
                     "model": rt["model"],
+                    "actual_model_version": actual_model_version,
+                    "latency_ms": elapsed_ms,
                     "validator_passed": True,
                     "validator_notes": [],
                     "assembled_prompt": prompt,
@@ -225,7 +279,10 @@ def synthesize_with_llm_or_fallback(
             if deadline_monotonic is not None and time.monotonic() > deadline_monotonic:
                 raise TimeoutError("Shared request deadline exceeded after validation")
             note = f"LLM 輸出未通過防幻覺驗證，已自動切換為確定性 Fallback：{'; '.join(errs)}"
+        except url_error.HTTPError as exc:
+            note = f"LLM API 回傳 HTTP {exc.code}，已自動切換為確定性 Fallback。"
         except (
+            http.client.HTTPException,
             url_error.URLError,
             OSError,
             TimeoutError,
@@ -245,6 +302,8 @@ def synthesize_with_llm_or_fallback(
         "execution_mode": "OFFLINE_DETERMINISTIC_FALLBACK",
         "provider": rt["provider"],
         "model": rt["model"],
+        "actual_model_version": actual_model_version,
+        "latency_ms": max(0, int((time.monotonic() - call_started) * 1000)),
         "validator_passed": True,
         "validator_notes": [note],
         "assembled_prompt": prompt,
