@@ -1,0 +1,252 @@
+"""[B17] Step C: Dynamic Prompt Assembly + Constrained Gemini/OpenAI Client + 5.5s Timeout Fallback.
+
+- ID: B17 | Job: Assemble schema-validated allowlisted Prompt (Input + RAG + diagnosis.md), optionally invoke live API with byte/time caps, validate via [B18], fallback safely
+- Depends on: B04 (schemas), B06 (builder), B16 (prompts/diagnosis.md), B18 (output_validator)
+- Test: pytest tests/test_validator.py -v
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import time
+from typing import Any
+from urllib import error as url_error
+from urllib import request as url_request
+
+from ai.output_validator import validate_llm_synthesis
+from context.builder import OutboundDeidentifiedContext
+from context.schemas import DeterministicFinding
+
+_PROMPT_TEMPLATE_PATH = Path(__file__).resolve().parent / "prompts" / "diagnosis.md"
+_MODEL_NAME_RE = re.compile(r"\A[A-Za-z0-9._-]{1,80}\Z")
+# Keep LLM timeout strictly below frontend's 8s overall fetch timeout so fallback completes inside budget
+LLM_TIMEOUT_SECONDS = 5.5
+MAX_LLM_RESPONSE_BYTES = 131_072  # 128 KiB cap against oversized/malicious responses
+
+LLM_SYNTHESIS_SCHEMA: dict[str, str] = {
+    "diagnosis_summary": "non-empty string in Traditional Chinese (NO percentage confidence)",
+    "what_if_causal_chain": "list[{cause, effect, consequence, severity ('high'|'medium')}]",
+    "recommended_actions": "non-empty list[{priority (1..20), domain ('software'|'hardware'|'measurement'), action, rationale, evidence_ids[]}]",
+    "missing_information": "list[string]",
+    "follow_up_questions": "list[{id, question, why_needed, suggested_options[], target_layer (2|3)}]",
+}
+
+
+def get_llm_runtime_status() -> dict[str, Any]:
+    """Report current LLM runtime status from environment variables (never echoes key value)."""
+    provider = (os.environ.get("CIRCUITSLEUTH_LLM_PROVIDER") or "gemini").strip().lower()
+    if provider not in ("gemini", "openai"):
+        provider = "gemini"
+    default_model = "gemini-2.5-flash" if provider == "gemini" else "gpt-4o-mini"
+    raw_model = (os.environ.get("CIRCUITSLEUTH_LLM_MODEL") or default_model).strip()
+    model = raw_model if _MODEL_NAME_RE.fullmatch(raw_model) else default_model
+    key_configured = bool((os.environ.get("CIRCUITSLEUTH_API_KEY") or "").strip())
+    live_enabled = (os.environ.get("CIRCUITSLEUTH_USE_LIVE_LLM") or "false").strip().lower() == "true"
+    return {
+        "provider": provider,
+        "model": model,
+        "api_key_configured": key_configured,
+        "live_llm_enabled": live_enabled,
+        "ready_for_live_api": key_configured and live_enabled,
+    }
+
+
+def _sanitize_outbound_context(raw_ctx: dict[str, Any]) -> dict[str, Any]:
+    """Re-validate every nested key, type, enum, and regex through OutboundDeidentifiedContext."""
+    validated = OutboundDeidentifiedContext.model_validate(raw_ctx)
+    return validated.model_dump(exclude_none=True)
+
+
+def _sanitize_rag_chunks(rag_chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    safe: list[dict[str, Any]] = []
+    for c in rag_chunks[:8]:
+        if not isinstance(c, dict):
+            continue
+        page_raw = c.get("page", 1)
+        page_val = page_raw if isinstance(page_raw, int) and not isinstance(page_raw, bool) and page_raw >= 1 else 1
+        safe.append(
+            {
+                "doc_id": str(c.get("doc_id", ""))[:64],
+                "doc_name": str(c.get("doc_name", ""))[:120],
+                "page": page_val,
+                "source_tier": str(c.get("source_tier", "project_source"))[:32],
+                "title": str(c.get("title", ""))[:160],
+                "excerpt": str(c.get("excerpt", ""))[:450],
+            }
+        )
+    return safe
+
+
+def build_diagnosis_prompt(
+    *,
+    outbound_context: dict[str, Any],
+    rag_chunks: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Assemble transparent System + User Prompt combining strictly validated input, official RAG, and output schema."""
+    system_prompt = _PROMPT_TEMPLATE_PATH.read_text(encoding="utf-8").strip()
+    user_payload = {
+        "task": "根據確定性工程分析結果與官方 Datasheet RAG，產出結構化診斷摘要、因果鏈、修復動作與追問",
+        "structured_input": _sanitize_outbound_context(outbound_context),
+        "rag_context": _sanitize_rag_chunks(rag_chunks),
+        "required_output_schema": LLM_SYNTHESIS_SCHEMA,
+    }
+    user_prompt = json.dumps(user_payload, ensure_ascii=False, indent=2)
+    return {
+        "system_prompt": system_prompt,
+        "user_prompt": user_prompt,
+        "char_count": len(system_prompt) + len(user_prompt),
+        "rag_hit_count": len(user_payload["rag_context"]),
+    }
+
+
+def _read_bounded_json(resp: Any, deadline_monotonic: float | None = None) -> dict[str, Any]:
+    raw = resp.read(MAX_LLM_RESPONSE_BYTES + 1)
+    if deadline_monotonic is not None and time.monotonic() > deadline_monotonic:
+        raise TimeoutError("LLM response read exceeded shared request deadline")
+    if len(raw) > MAX_LLM_RESPONSE_BYTES:
+        raise ValueError(f"LLM HTTP response exceeded {MAX_LLM_RESPONSE_BYTES} byte limit")
+    parsed = json.loads(raw.decode("utf-8"))
+    if not isinstance(parsed, dict):
+        raise ValueError("LLM envelope must be a JSON object")
+    return parsed
+
+
+def _call_gemini(
+    api_key: str,
+    model: str,
+    prompt: dict[str, Any],
+    timeout_s: float,
+    deadline_monotonic: float | None = None,
+) -> Any:
+    # Pass API key strictly via x-goog-api-key header (never in URL query string).
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    body = {
+        "system_instruction": {"parts": [{"text": prompt["system_prompt"]}]},
+        "contents": [{"role": "user", "parts": [{"text": prompt["user_prompt"]}]}],
+        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2},
+    }
+    req = url_request.Request(
+        url,
+        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+        method="POST",
+    )
+    with url_request.urlopen(req, timeout=timeout_s) as resp:
+        data = _read_bounded_json(resp, deadline_monotonic=deadline_monotonic)
+    return json.loads(data["candidates"][0]["content"]["parts"][0]["text"])
+
+
+def _call_openai(
+    api_key: str,
+    model: str,
+    prompt: dict[str, Any],
+    timeout_s: float,
+    deadline_monotonic: float | None = None,
+) -> Any:
+    url = "https://api.openai.com/v1/chat/completions"
+    body = {
+        "model": model,
+        "temperature": 0.2,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": prompt["system_prompt"]},
+            {"role": "user", "content": prompt["user_prompt"]},
+        ],
+    }
+    req = url_request.Request(
+        url,
+        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+        method="POST",
+    )
+    with url_request.urlopen(req, timeout=timeout_s) as resp:
+        data = _read_bounded_json(resp, deadline_monotonic=deadline_monotonic)
+    return json.loads(data["choices"][0]["message"]["content"])
+
+
+def synthesize_with_llm_or_fallback(
+    *,
+    outbound_context: dict[str, Any],
+    rag_chunks: list[dict[str, Any]],
+    deterministic_findings: list[DeterministicFinding],
+    valid_evidence_ids: set[str],
+    current_layer: int,
+    allow_pullup_modification: bool,
+    deadline_monotonic: float | None = None,
+) -> dict[str, Any]:
+    """Invoke Gemini/OpenAI within remaining request deadline; catch RecursionError/timeout/validation & fallback cleanly."""
+    prompt = build_diagnosis_prompt(outbound_context=outbound_context, rag_chunks=rag_chunks)
+    rt = get_llm_runtime_status()
+    api_key = (os.environ.get("CIRCUITSLEUTH_API_KEY") or "").strip()
+
+    if rt["ready_for_live_api"] and api_key:
+        effective_timeout = LLM_TIMEOUT_SECONDS
+        if deadline_monotonic is not None:
+            remaining = deadline_monotonic - time.monotonic()
+            if remaining <= 0.5:
+                return {
+                    "execution_mode": "OFFLINE_DETERMINISTIC_FALLBACK",
+                    "provider": rt["provider"],
+                    "model": rt["model"],
+                    "validator_passed": True,
+                    "validator_notes": ["剩餘請求時間預算不足，已直接回退確定性結果以確保低於前端 8s 逾時。"],
+                    "assembled_prompt": prompt,
+                    "llm_override": None,
+                }
+            effective_timeout = min(LLM_TIMEOUT_SECONDS, remaining)
+        try:
+            raw_json = (
+                _call_gemini(api_key, rt["model"], prompt, effective_timeout, deadline_monotonic=deadline_monotonic)
+                if rt["provider"] == "gemini"
+                else _call_openai(api_key, rt["model"], prompt, effective_timeout, deadline_monotonic=deadline_monotonic)
+            )
+            if deadline_monotonic is not None and time.monotonic() > deadline_monotonic:
+                raise TimeoutError("Shared request deadline exceeded before adopting LLM output")
+            ok, errs = validate_llm_synthesis(
+                raw_json,
+                valid_evidence_ids=valid_evidence_ids,
+                deterministic_findings=deterministic_findings,
+                current_layer=current_layer,
+                allow_pullup_modification=allow_pullup_modification,
+            )
+            if ok and (deadline_monotonic is None or time.monotonic() <= deadline_monotonic):
+                return {
+                    "execution_mode": "LIVE_API_VERIFIED",
+                    "provider": rt["provider"],
+                    "model": rt["model"],
+                    "validator_passed": True,
+                    "validator_notes": [],
+                    "assembled_prompt": prompt,
+                    "llm_override": raw_json,
+                }
+            if deadline_monotonic is not None and time.monotonic() > deadline_monotonic:
+                raise TimeoutError("Shared request deadline exceeded after validation")
+            note = f"LLM 輸出未通過防幻覺驗證，已自動切換為確定性 Fallback：{'; '.join(errs)}"
+        except (
+            url_error.URLError,
+            OSError,
+            TimeoutError,
+            KeyError,
+            IndexError,
+            OverflowError,
+            RecursionError,
+            TypeError,
+            ValueError,
+            json.JSONDecodeError,
+        ) as exc:
+            note = f"LLM API 呼叫失敗或逾時（>{effective_timeout:.1f}s），已自動切換為確定性 Fallback：{type(exc).__name__}"
+    else:
+        note = "目前以離線確定性管線運行（Prompt 與 RAG 已完整組裝；設定 CIRCUITSLEUTH_API_KEY + CIRCUITSLEUTH_USE_LIVE_LLM=true 即可啟用真 API）。"
+
+    return {
+        "execution_mode": "OFFLINE_DETERMINISTIC_FALLBACK",
+        "provider": rt["provider"],
+        "model": rt["model"],
+        "validator_passed": True,
+        "validator_notes": [note],
+        "assembled_prompt": prompt,
+        "llm_override": None,
+    }

@@ -1,0 +1,25 @@
+# Environment & secrets (NEVER commit real API keys to this Public repo)
+.env
+.env.*
+!.env.example
+
+# Python virtualenvs, caches, and runtime artifacts
+.venv/
+venv/
+backend/.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+backend/data/
+
+# Frontend build & caches
+node_modules/
+dist/
+*.tsbuildinfo
+
+# OS / IDE clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
