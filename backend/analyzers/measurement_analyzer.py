@@ -56,10 +56,12 @@ def _measure_rise_time_ns(
     best_window: tuple[float, float] | None = None
     for i in range(1, len(values)):
         prev_v, cur_v = values[i - 1], values[i]
-        if prev_v <= th_lo < cur_v:
+        crossed_lo = prev_v <= th_lo < cur_v
+        if crossed_lo:
             frac = (th_lo - prev_v) / (cur_v - prev_v)
             t_lo = time_us[i - 1] + frac * (time_us[i] - time_us[i - 1])
-        elif t_lo is not None and prev_v < th_hi <= cur_v:
+        # Independent check (not elif) so a fast edge crossing BOTH th_lo and th_hi inside one interval interpolates accurately
+        if t_lo is not None and prev_v < th_hi <= cur_v:
             frac = (th_hi - prev_v) / (cur_v - prev_v)
             t_hi = time_us[i - 1] + frac * (time_us[i] - time_us[i - 1])
             dt_ns = (t_hi - t_lo) * 1000.0
@@ -68,7 +70,7 @@ def _measure_rise_time_ns(
                     best_ns = dt_ns
                     best_window = (max(0.0, t_lo - 0.5), t_hi + 1.0)
             t_lo = None
-        elif cur_v < th_lo:
+        elif not crossed_lo and cur_v < th_lo:
             t_lo = None
     return (round(best_ns, 1) if best_ns is not None else None), best_window
 
@@ -342,11 +344,13 @@ def analyze_waveform_metrics(
     wf: UniversalWaveform | None,
     *,
     vdd_v: float = 3.3,
+    domain_hint: str | None = None,
 ) -> dict[str, Any]:
     """Extract deterministic physical metrics using fixed VDD reference and distinct UM10204 vs 10-90% fields."""
     if wf is None:
         return {"has_waveform": False, "warnings": []}
 
+    effective_domain = wf.domain if wf.domain != "generic" else (domain_hint or "generic")
     rise_10_90: float | None = None
     rise_30_70: float | None = None
     rise_window: tuple[float, float] | None = None
@@ -362,7 +366,7 @@ def analyze_waveform_metrics(
     if has_raw_samples:
         v_peak_v = max(wf.channels[0].values)
         rise_10_90, win_10_90 = _measure_rise_time_ns(wf.time_us, wf.channels[0].values, 0.1, 0.9)
-        if wf.domain == "i2c":
+        if effective_domain == "i2c":
             failed_to_reach_vih = v_peak_v < 0.7 * vdd_v
             rise_30_70, win_30_70 = _measure_rise_time_ns(
                 wf.time_us, wf.channels[0].values, 0.3, 0.7, vdd_ref_v=vdd_v
@@ -371,7 +375,7 @@ def analyze_waveform_metrics(
         else:
             rise_30_70, win_30_70 = _measure_rise_time_ns(wf.time_us, wf.channels[0].values, 0.3, 0.7)
             rise_window = win_10_90
-        if wf.domain == "i2c" and len(wf.channels) >= 2 and len(wf.channels[1].values) == len(wf.time_us):
+        if effective_domain == "i2c" and len(wf.channels) >= 2 and len(wf.channels[1].values) == len(wf.time_us):
             decoded_i2c = decode_i2c_first_frame(wf.time_us, wf.channels[0].values, wf.channels[1].values)
 
     # Read pre-summarized badges WITHOUT conflating 10-90% summary badges with UM10204 0.3-0.7 VDD!
@@ -417,16 +421,21 @@ def analyze_waveform_metrics(
             "warnings": ["上傳的波形摘要未包含有效取樣點或實測指標，系統維持既有層級，未升格至 Layer 3。"],
         }
 
-    um10204_rise = rise_30_70 if has_raw_samples else metric_um10204_ns
-    effective_10_90 = rise_10_90 if has_raw_samples else metric_10_90_ns
+    # Sample-less I2C summaries MUST NOT promote unverified client rise-time text into UM10204 PASS/FAIL (stay PENDING)
+    um10204_rise = rise_30_70 if has_raw_samples else (None if effective_domain == "i2c" else metric_um10204_ns)
+    effective_10_90 = rise_10_90 if has_raw_samples else (metric_10_90_ns if metric_10_90_ns is not None else metric_um10204_ns)
     effective_addr = (decoded_i2c["address_hex"] if decoded_i2c else None) or metric_addr
     effective_ack = (decoded_i2c["ack_label"] if decoded_i2c else None) or metric_ack
+
+    extra_warnings: list[str] = []
+    if effective_domain == "i2c" and not has_raw_samples and (metric_um10204_ns is not None or metric_10_90_ns is not None):
+        extra_warnings.append("僅收到無取樣點的波形摘要，未經伺服器重算 UM10204 0.3–0.7 VDD；請上傳原始 CSV 進行時序判定。")
 
     return {
         "has_waveform": True,
         "has_raw_samples": has_raw_samples,
         "filename": wf.filename,
-        "domain": wf.domain,
+        "domain": effective_domain,
         "vdd_ref_v": vdd_v,
         "v_peak_v": round(v_peak_v, 3) if v_peak_v is not None else None,
         "failed_to_reach_vih": failed_to_reach_vih,
@@ -441,7 +450,7 @@ def analyze_waveform_metrics(
         "decoded_ack": effective_ack,
         "sample_count": wf.sample_count or len(wf.time_us),
         "metrics_summary": [{"label": m.label, "value": m.value, "status": m.status} for m in wf.metrics],
-        "warnings": [],
+        "warnings": extra_warnings,
     }
 
 
@@ -450,23 +459,52 @@ def refresh_waveform_i2c_badges(
     *,
     vdd_v: float = 3.3,
     i2c_spec_limit_ns: float = 1000.0,
+    domain_hint: str | None = None,
 ) -> UniversalWaveform:
-    """Recompute I2C rise-time / V_IH badges from stored raw samples whenever VDD or clock evidence updates."""
-    if wf.domain != "i2c" or len(wf.time_us) < 4 or not wf.channels or len(wf.channels[0].values) != len(wf.time_us):
+    """Recompute stored I2C rise-time / V_IH badges so /waveform and /analyze never contradict each other."""
+    effective_domain = wf.domain if wf.domain != "generic" else (domain_hint or "generic")
+    if effective_domain != "i2c":
         return wf
+
+    kept_metrics = [
+        m
+        for m in wf.metrics
+        if "上升" not in m.label
+        and "rise" not in m.label.lower()
+        and "0.7 vdd" not in m.label.lower()
+        and "um10204" not in m.label.lower()
+    ]
+    new_annotations = [
+        a
+        for a in wf.annotations
+        if "rise time" not in a.label.lower()
+        and "rising edge" not in a.label.lower()
+        and "上升沿" not in a.label
+        and "上升時間" not in a.label
+    ]
+
+    has_raw_samples = bool(len(wf.time_us) >= 4 and wf.channels and len(wf.channels[0].values) == len(wf.time_us))
+    if not has_raw_samples:
+        had_rise_metric = len(kept_metrics) != len(wf.metrics)
+        new_metrics: list[DynamicMetric] = []
+        if had_rise_metric:
+            new_metrics.append(
+                DynamicMetric(
+                    label="SDA 上升時間 (UM10204 0.3–0.7 VDD)",
+                    value="待補原始 CSV",
+                    subtext="僅有前端摘要，缺少取樣點無法驗證 UM10204",
+                    status="warn",
+                )
+            )
+        new_metrics.extend(kept_metrics)
+        is_fault = any(m.status == "fail" for m in kept_metrics)
+        return wf.model_copy(update={"metrics": new_metrics, "annotations": new_annotations, "is_fault": is_fault})
 
     vals = wf.channels[0].values
     rise_10_90, _ = _measure_rise_time_ns(wf.time_us, vals, 0.1, 0.9)
     rise_30_70, rise_win_30_70 = _measure_rise_time_ns(wf.time_us, vals, 0.3, 0.7, vdd_ref_v=vdd_v)
     failed_to_reach_vih = max(vals) < 0.7 * vdd_v
-
-    kept_metrics = [
-        m
-        for m in wf.metrics
-        if "上升" not in m.label and "rise" not in m.label.lower() and "0.7 vdd" not in m.label.lower()
-    ]
-    new_metrics: list[DynamicMetric] = []
-    new_annotations = [a for a in wf.annotations if "Rise Time" not in a.label]
+    new_metrics = []
     is_fault = any(m.status == "fail" for m in kept_metrics) or failed_to_reach_vih
 
     if failed_to_reach_vih:

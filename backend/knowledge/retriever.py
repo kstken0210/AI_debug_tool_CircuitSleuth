@@ -78,7 +78,71 @@ CURATED_OFFICIAL_DATASHEETS: tuple[dict[str, Any], ...] = (
         "title": "Alpha & Omega AO3400A — Logic-Level NMOS (3.3V Compatible)",
         "excerpt": "Logic-level N-channel MOSFET guaranteeing R_DS(on) < 40 mOhm at V_GS = 2.5 V and < 28 mOhm at V_GS = 4.5 V; suitable for direct 3.3 V MCU GPIO drive.",
     },
+    {
+        "doc_id": "DS-ESP32-STRAPPING",
+        "doc_name": "ESP32_Series_Datasheet_v5.3.pdf",
+        "page": 22,
+        "citation_location": "ESP32_Series_Datasheet_v5.3.pdf §3 Table 3-1 p.22",
+        "source_tier": "official_datasheet",
+        "domain": "generic",
+        "keywords": ("esp32", "strapping", "gpio0", "gpio2", "gpio5", "gpio12", "gpio15", "mtdi", "vdd_sdio", "efuse", "boot"),
+        "title": "Espressif ESP32 Series Datasheet v5.3 §3 Table 3-1 (p.22) — Strapping Pins (GPIO0/2/5/12/15)",
+        "excerpt": "Classic ESP32 has 5 strapping pins: GPIO0, GPIO2, GPIO5, GPIO12 (MTDI), and GPIO15 (MTDO) (Datasheet v5.3 §3 Table 3-1 p.22). GPIO0 low at reset enters Download Boot; GPIO12 high selects 1.8 V VDD_SDIO unless overridden by eFuse.",
+    },
+    {
+        "doc_id": "DS-ESP32-ADC2-WIFI",
+        "doc_name": "https://docs.espressif.com/projects/esp-idf/en/v4.4/esp32/api-reference/peripherals/adc.html#adc-limitations",
+        "page": 1,
+        "citation_location": "https://docs.espressif.com/projects/esp-idf/en/v4.4/esp32/api-reference/peripherals/adc.html#adc-limitations",
+        "source_tier": "official_datasheet",
+        "domain": "generic",
+        "keywords": ("esp32", "adc2", "adc1", "wifi", "analogread", "adc2_get_raw", "gpio32", "gpio39"),
+        "title": "Espressif ESP-IDF v4.4 ESP32 ADC API — ADC Limitations (ADC2 Shared with Wi-Fi)",
+        "excerpt": "Per https://docs.espressif.com/projects/esp-idf/en/v4.4/esp32/api-reference/peripherals/adc.html#adc-limitations, on classic ESP32 the Wi-Fi driver uses ADC2; once Wi-Fi radio is active (WiFi.begin / esp_wifi_start), application ADC2 reads fail—migrate analog sensors to ADC1 (GPIO32-GPIO39).",
+    },
+    {
+        "doc_id": "DS-ESP32-ABS-MAX",
+        "doc_name": "ESP32_Series_Datasheet_v5.3.pdf",
+        "page": 52,
+        "citation_location": "ESP32_Series_Datasheet_v5.3.pdf §5.1 Table 5-1 p.51 & §5.3 Table 5-3 p.52",
+        "source_tier": "official_datasheet",
+        "domain": "generic",
+        "keywords": ("esp32", "overvoltage", "3.6v", "5v", "abs", "max", "level_shifter", "divider", "gpio", "過壓"),
+        "title": "Espressif ESP32 Series Datasheet v5.3 §5.1 (p.51) & §5.3 Table 5-3 (p.52) — Max 3.6 V / VDD + 0.3 V",
+        "excerpt": "Classic ESP32 pins are NOT 5 V tolerant: power-domain absolute max is 3.6 V (§5.1 Table 5-1 p.51) and GPIO high-level input V_IH max is VDD + 0.3 V (§5.3 Table 5-3 p.52). Isolate > 3.6 V paths via an LV-side level shifter or verified divider <= 3.6 V.",
+    },
+    {
+        "doc_id": "DS-UART-WIRING",
+        "doc_name": "https://docs.espressif.com/projects/esp-idf/en/v5.3/esp32/api-reference/peripherals/uart.html",
+        "page": 1,
+        "citation_location": "https://docs.espressif.com/projects/esp-idf/en/v5.3/esp32/api-reference/peripherals/uart.html",
+        "source_tier": "official_datasheet",
+        "domain": "generic",
+        "keywords": ("uart", "serial", "tx", "rx", "baud", "gnd", "crossover", "contention", "鮑率", "共地"),
+        "title": "Espressif ESP-IDF v5.3 ESP32 UART API — TX/RX Crossover, Common GND & Baud",
+        "excerpt": "Per https://docs.espressif.com/projects/esp-idf/en/v5.3/esp32/api-reference/peripherals/uart.html, asynchronous UART requires TX-to-RX crossover wiring, a shared GND reference (unless galvanically isolated), and matching baud rates; two active push-pull TX outputs contend.",
+    },
 )
+
+# Single-source-of-truth official citation table shared by BOTH RAG retriever and deterministic EvidenceLedger!
+OFFICIAL_CITATIONS_BY_DOC_ID: dict[str, dict[str, Any]] = {
+    entry["doc_id"]: {
+        "location": str(entry.get("citation_location") or f"{entry['doc_name']} p.{entry['page']}"),
+        "title": entry["title"],
+        "doc_name": entry["doc_name"],
+        "page": entry["page"],
+    }
+    for entry in CURATED_OFFICIAL_DATASHEETS
+}
+
+# Deterministic rule-to-official-RAG priority mapping ensuring mixed-domain (e.g. I2C + beginner) cases ALWAYS hit!
+RULE_TO_RAG_DOC_IDS: dict[str, tuple[str, ...]] = {
+    "esp32_strapping_pin_check": ("DS-ESP32-STRAPPING",),
+    "esp32_adc2_wifi_conflict": ("DS-ESP32-ADC2-WIFI",),
+    "esp32_gpio_overvoltage_check": ("DS-ESP32-ABS-MAX",),
+    "uart_wiring_and_baud_check": ("DS-UART-WIRING",),
+}
+_RULE_RAG_ORDER: tuple[str, ...] = tuple(RULE_TO_RAG_DOC_IDS.keys())
 
 INDEX_FILE = Path(__file__).resolve().parent / "index.json"
 
@@ -156,17 +220,37 @@ def retrieve_datasheet_chunks(
     domain: str,
     query_text: str,
     top_k: int = 4,
+    triggered_rules: list[str] | set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Score and return top-k datasheet excerpts with validated source_tier and integer page numbers."""
+    """Score and return top-k datasheet excerpts, deterministically pinning official entries for triggered rules."""
     q_low = query_text.lower()
     q_tokens = _tokenize(query_text)
     pool = list(CURATED_OFFICIAL_DATASHEETS) + _load_optional_index()
+
+    ordered_rules: list[str]
+    if isinstance(triggered_rules, set):
+        ordered_rules = sorted(
+            triggered_rules,
+            key=lambda r: (_RULE_RAG_ORDER.index(r) if r in _RULE_RAG_ORDER else 999, r),
+        )
+    else:
+        ordered_rules = list(triggered_rules or ())
+
+    pinned_doc_ids: list[str] = []
+    for rule_id in ordered_rules:
+        for doc_id in RULE_TO_RAG_DOC_IDS.get(rule_id, ()):
+            if doc_id not in pinned_doc_ids:
+                pinned_doc_ids.append(doc_id)
+
+    pinned_set = set(pinned_doc_ids)
+    pinned_chunks_by_id: dict[str, dict[str, Any]] = {}
     scored: list[dict[str, Any]] = []
 
     for entry in pool:
         page = _safe_page_num(entry.get("page"))
         if page is None:
             continue
+        doc_id = str(entry.get("doc_id", "DS-CUSTOM"))
         score = 0
         if entry.get("domain") == domain:
             score += 4
@@ -177,18 +261,31 @@ def retrieve_datasheet_chunks(
                 score += 3
         hay = f"{entry.get('title', '')} {entry.get('excerpt', '')}"
         score += min(5, len(q_tokens & _tokenize(hay)))
-        if score > 0:
-            scored.append(
-                {
-                    "doc_id": str(entry.get("doc_id", "DS-CUSTOM")),
-                    "doc_name": str(entry["doc_name"]),
-                    "page": page,
-                    "source_tier": str(entry.get("source_tier", "project_source")),
-                    "title": str(entry.get("title", entry["doc_name"])),
-                    "excerpt": str(entry["excerpt"])[:450],
-                    "score": score,
-                }
-            )
+        chunk = {
+            "doc_id": doc_id,
+            "doc_name": str(entry["doc_name"]),
+            "page": page,
+            "source_tier": str(entry.get("source_tier", "project_source")),
+            "title": str(entry.get("title", entry["doc_name"])),
+            "excerpt": str(entry["excerpt"])[:450],
+            "score": score,
+        }
+        if doc_id in pinned_set and doc_id not in pinned_chunks_by_id:
+            chunk["score"] = max(score, 100)
+            pinned_chunks_by_id[doc_id] = chunk
+        elif score > 0:
+            scored.append(chunk)
 
     scored.sort(key=lambda item: (item["score"], item["doc_id"]), reverse=True)
-    return scored[:top_k]
+    pinned_ordered = [pinned_chunks_by_id[did] for did in pinned_doc_ids if did in pinned_chunks_by_id]
+    # Keep <= 6 chunks total (strictly inside llm_client's 8-chunk cap) while ensuring BOTH domain & pinned rules fit
+    effective_limit = min(6, max(top_k, len(pinned_ordered) + 2)) if pinned_ordered else top_k
+    combined = list(pinned_ordered)
+    seen = {c["doc_id"] for c in combined}
+    for item in scored:
+        if len(combined) >= effective_limit:
+            break
+        if item["doc_id"] not in seen:
+            seen.add(item["doc_id"])
+            combined.append(item)
+    return combined[:effective_limit]

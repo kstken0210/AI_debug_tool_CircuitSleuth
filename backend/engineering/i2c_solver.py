@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from analyzers.circuit_analyzer import filter_valid_manual_measurements
 from context.schemas import (
     CodeLineHighlight,
     DeterministicFinding,
@@ -51,12 +52,21 @@ def can_authorize_pullup_modification(
         return True
     if current_layer < 2:
         return False
-    if onboard_pullup_confirmed == "yes":
+    # Require explicit confirmation that no conflicting onboard pull-ups exist before authorizing hardware changes
+    if onboard_pullup_confirmed != "no":
         return False
 
+    # Require explicit VDD, zero pin-net/BOM/QA/over-voltage conflicts, complete SDA+SCL pull-up topology, and confirmed populated+ohm state on BOTH lines
     has_verified_topology = bool(
         circuit_info.get("has_netlist")
+        and circuit_info.get("vcc_explicit") is True
+        and not circuit_info.get("has_pin_net_conflict", False)
+        and not circuit_info.get("has_bom_netlist_conflict", False)
+        and not circuit_info.get("has_qa_netlist_conflict", False)
+        and not circuit_info.get("has_esp32_gpio_overvoltage", False)
         and circuit_info.get("has_i2c_pullup_topology")
+        and circuit_info.get("sda_pullup_complete") is True
+        and circuit_info.get("scl_pullup_complete") is True
         and (circuit_info.get("pullup_ohm") is not None or circuit_info.get("pullup_populated") is False)
     )
     if not has_verified_topology:
@@ -96,6 +106,7 @@ def _evaluate_i2c_state(
     manual_measurements: list[dict[str, Any]],
     qa_answers: dict[str, str],
     onboard_pullup_confirmed: str,
+    has_layer2: bool | None = None,
 ) -> dict[str, Any]:
     """Step 1: Pure deterministic evidence collection and rule judgment (no narrative assembly)."""
     ledger = EvidenceLedger()
@@ -142,37 +153,123 @@ def _evaluate_i2c_state(
             summary="未提供完整韌體程式碼或未抽出 I2C 地址／時鐘設定。",
         )
 
-    # Layer 2 evidence (netlist / QA / manual measurements)
-    has_layer2 = bool(
-        circuit_info["has_netlist"]
-        or circuit_info["sensor_expected_i2c_addr"]
-        or circuit_info["pullup_ohm"] is not None
-        or circuit_info["pullup_populated"] is False
-        or qa_answers
-        or manual_measurements
+    # Layer 2 evidence (shared single source of truth with /evidence when has_layer2 is provided)
+    has_bom = bool(circuit_info.get("has_bom"))
+    has_qa = bool(qa_answers and any(str(v).strip() for v in qa_answers.values()))
+    valid_manual_meas = filter_valid_manual_measurements(manual_measurements)
+    effective_l2 = (
+        has_layer2
+        if has_layer2 is not None
+        else bool(
+            circuit_info["has_netlist"]
+            or has_bom
+            or circuit_info["sensor_expected_i2c_addr"]
+            or circuit_info["pullup_ohm"] is not None
+            or circuit_info["pullup_populated"] is False
+            or has_qa
+            or valid_manual_meas
+        )
     )
     ev_circuit: str | None = None
-    if has_layer2:
-        parts: list[str] = []
-        if circuit_info["sensor_expected_i2c_addr"]:
-            parts.append(f"U2.SDO={circuit_info.get('sdo_connection') or 'GND'} (預期地址 {circuit_info['sensor_expected_i2c_addr']})")
+    ev_qa: str | None = None
+    ev_manual: str | None = None
+    if effective_l2:
+        # Keep circuit-file facts strictly separate from QA-supplied facts so QA never contaminates `circuit/project_source`!
+        sdo_src = circuit_info.get("sdo_source")
+        pullup_src = circuit_info.get("pullup_source")
+        cap_src = circuit_info.get("bus_cap_source")
+        is_circuit_file = bool(circuit_info["has_netlist"] or has_bom)
+
+        circuit_parts: list[str] = []
+        qa_fact_parts: list[str] = []
+        if has_bom:
+            bom_names = ", ".join(circuit_info.get("bom_source_names") or [])
+            circuit_parts.append(
+                f"已匯入嘉立創／EasyEDA BOM（{bom_names or circuit_info['source_name']}，共 {circuit_info.get('bom_designator_count', 0)} 個位號；僅提供元件規格參考，不含接線拓撲）"
+            )
+        if circuit_info.get("sdo_connection"):
+            addr_note = f" (預期地址 {circuit_info['sensor_expected_i2c_addr']})" if circuit_info.get("sensor_expected_i2c_addr") else ""
+            sdo_txt = f"U2.SDO={circuit_info['sdo_connection']}{addr_note}"
+            if sdo_src == "qa":
+                qa_fact_parts.append(sdo_txt)
+            else:
+                circuit_parts.append(sdo_txt)
+        elif circuit_info.get("sensor_expected_i2c_addr"):
+            if sdo_src == "qa":
+                qa_fact_parts.append(f"使用者回報預期地址 {circuit_info['sensor_expected_i2c_addr']}（SDO 腳位接線尚未確認）")
+            else:
+                circuit_parts.append(f"元件預設地址 {circuit_info['sensor_expected_i2c_addr']}（SDO 腳位接線尚未確認）")
         if circuit_info["pullup_populated"] is False:
-            parts.append("外部上拉電阻未安裝 (OPEN)")
+            pu_txt = "外部上拉電阻未安裝 (OPEN)"
+            if pullup_src == "qa":
+                qa_fact_parts.append(pu_txt)
+            else:
+                circuit_parts.append(pu_txt)
         elif circuit_info["pullup_ohm"] is not None:
             sink_note = f"，I_OL≈{circuit_info['pullup_sink_ma']} mA" if circuit_info.get("pullup_sink_ma") is not None else ""
-            parts.append(f"上拉電阻 {circuit_info['pullup_ohm'] / 1000:g} kΩ{sink_note}")
+            pu_txt = f"上拉電阻 {circuit_info['pullup_ohm'] / 1000:g} kΩ{sink_note}"
+            if pullup_src == "qa":
+                qa_fact_parts.append(pu_txt)
+            else:
+                circuit_parts.append(pu_txt)
         if circuit_info["bus_cap_f"] is not None:
-            parts.append(f"匯流排電容 {circuit_info['bus_cap_f'] * 1e12:g} pF")
-        if manual_measurements:
-            mm_txt = "；".join(f"{m.get('node')} {m.get('metric')}={m.get('value')}{m.get('unit')}" for m in manual_measurements[:2])
-            parts.append(f"手動量測：{mm_txt}")
-        ev_circuit = ledger.add(
-            category="confirmed_fact",
-            source_type="circuit" if circuit_info["has_netlist"] else "user_qa",
-            location=circuit_info["source_name"],
-            source_tier="project_source" if circuit_info["has_netlist"] else "user_report",
-            summary="；".join(parts) if parts else "使用者已回覆 Layer 2 硬體接線資訊。",
-        )
+            cap_txt = f"匯流排電容 {circuit_info['bus_cap_f'] * 1e12:g} pF"
+            if cap_src == "qa":
+                qa_fact_parts.append(cap_txt)
+            else:
+                circuit_parts.append(cap_txt)
+
+        # Record substantive manual measurements and user QA as their own independent ledger items
+        if valid_manual_meas:
+            mm_txt = "；".join(
+                f"{m.get('node') or '量測點'} {m.get('metric') or '讀值'}={m.get('value')}{m.get('unit') or ''}".strip()
+                for m in valid_manual_meas[:3]
+            )
+            ev_manual = ledger.add(
+                category="confirmed_fact",
+                source_type="manual_measurement",
+                location="manual_measurement",
+                source_tier="lab_measurement",
+                summary=f"使用者手動量測：{mm_txt}。",
+            )
+
+        if has_qa or qa_fact_parts:
+            qa_pairs = [
+                f"{str(k).strip()}={str(v).strip()}"
+                for k, v in (qa_answers or {}).items()
+                if str(v).strip()
+            ]
+            qa_bits = list(qa_fact_parts)
+            if qa_pairs:
+                qa_bits.append("問答回覆：" + "；".join(qa_pairs[:4]))
+            ev_qa = ledger.add(
+                category="confirmed_fact",
+                source_type="user_qa",
+                location="user_qa",
+                source_tier="user_report",
+                summary="；".join(qa_bits) + "。" if qa_bits else "使用者已回覆 Layer 2 硬體問答資訊。",
+            )
+
+        if is_circuit_file:
+            ev_circuit = ledger.add(
+                category="confirmed_fact",
+                source_type="circuit",
+                location=circuit_info["source_name"],
+                source_tier="project_source",
+                summary="；".join(circuit_parts) if circuit_parts else f"已解析硬體檔案 {circuit_info['source_name']}（未包含顯式 SDO 或 I2C 上拉接線）。",
+            )
+        elif ev_qa is not None:
+            ev_circuit = ev_qa
+        elif ev_manual is not None:
+            ev_circuit = ev_manual
+        elif circuit_parts:
+            ev_circuit = ledger.add(
+                category="confirmed_fact",
+                source_type="circuit",
+                location=circuit_info["source_name"],
+                source_tier="project_source",
+                summary="；".join(circuit_parts),
+            )
 
     # Layer 3 evidence (only when waveform contains substantive samples or parsed physical metrics)
     has_layer3 = bool(waveform_info.get("has_waveform"))
@@ -211,7 +308,7 @@ def _evaluate_i2c_state(
 
     if has_layer3:
         current_layer, strength = 3, "High"
-    elif has_layer2:
+    elif effective_l2:
         current_layer, strength = 2, "Medium"
     else:
         current_layer, strength = 1, "Low"
@@ -263,7 +360,8 @@ def _evaluate_i2c_state(
     wf_nack = wf_ack == "NACK"
     addr_mismatch = code_vs_hw_mismatch or wf_vs_hw_mismatch or wf_vs_code_mismatch or wf_nack
 
-    addr_ev_ids = [eid for eid in (ev_code, ev_circuit, ev_wf, ev_ds) if eid]
+    ev_addr_hw = ev_qa if (circuit_info.get("sdo_source") == "qa" and ev_qa) else ev_circuit
+    addr_ev_ids = [eid for eid in (ev_code, ev_addr_hw, ev_wf, ev_ds) if eid]
     has_comparable_pair = bool(
         (cfg_addr and expected_addr) or (wf_addr and expected_addr) or (wf_addr and cfg_addr)
     )
@@ -329,6 +427,30 @@ def _evaluate_i2c_state(
 
     rise_failed = False
     failed_vih = bool(waveform_info.get("failed_to_reach_vih"))
+    def _dedup_ev(*ids: str | None) -> list[str]:
+        out: list[str] = []
+        for eid in ids:
+            if eid and eid not in out:
+                out.append(eid)
+        return out
+
+    # Collect every evidence source actually used for RC calculation (`pullup_source` + `bus_cap_source`)
+    rc_source_evs: list[str] = []
+    if circuit_info.get("pullup_source") == "netlist" and ev_circuit:
+        rc_source_evs.append(ev_circuit)
+    elif circuit_info.get("pullup_source") == "qa" and ev_qa:
+        rc_source_evs.append(ev_qa)
+    if circuit_info.get("bus_cap_source") == "netlist" and ev_circuit:
+        rc_source_evs.append(ev_circuit)
+    elif circuit_info.get("bus_cap_source") == "qa" and ev_qa:
+        rc_source_evs.append(ev_qa)
+    if circuit_info.get("has_qa_netlist_conflict") and ev_qa:
+        rc_source_evs.append(ev_qa)
+    rc_source_evs = _dedup_ev(*rc_source_evs)
+    if not rc_source_evs:
+        rc_source_evs = _dedup_ev(ev_circuit, ev_qa)
+
+    elif_rc_allowed = effective_l2 and theo_tr_ns is not None and bool(rc_source_evs)
     if has_layer3 and failed_vih:
         rise_failed = True
         v_peak = waveform_info.get("v_peak_v")
@@ -378,7 +500,7 @@ def _evaluate_i2c_state(
                 evidence_ids=[eid for eid in (ev_wf, ev_ds) if eid],
             )
         )
-    elif has_layer2 and theo_tr_ns is not None and ev_circuit:
+    elif elif_rc_allowed:
         rise_failed = theo_tr_ns > spec_limit_ns
         findings.append(
             DeterministicFinding(
@@ -392,7 +514,7 @@ def _evaluate_i2c_state(
                     if rise_failed
                     else "理論 RC 時間常數處於合理區間，仍建議上傳波形確認實測值。"
                 ),
-                evidence_ids=[ev_circuit, ev_ds],
+                evidence_ids=_dedup_ev(*rc_source_evs, ev_ds),
             )
         )
 
@@ -418,6 +540,9 @@ def _evaluate_i2c_state(
         "spec_limit_ns": spec_limit_ns,
         "ev_code": ev_code,
         "ev_circuit": ev_circuit,
+        "ev_addr_hw": ev_addr_hw,
+        "ev_qa": ev_qa,
+        "rc_source_evs": rc_source_evs,
         "ev_wf": ev_wf,
         "ev_ds": ev_ds,
         "addr_mismatch": addr_mismatch,
@@ -429,6 +554,7 @@ def _evaluate_i2c_state(
         "wf_addr": wf_addr,
         "wf_ack": wf_ack,
         "allow_pullup_mod": allow_pullup_mod,
+        "onboard_pullup_confirmed": onboard_pullup_confirmed,
         "has_layer3": has_layer3,
     }
 
@@ -476,21 +602,36 @@ def _build_i2c_narrative(state: dict[str, Any], code_info: dict[str, Any], circu
             )
         )
 
+    # Independently check SDO wiring, SDA pull-up, and SCL pull-up completeness (not tied only to current_layer == 1!)
+    sdo_confirmed = circuit_info.get("sdo_connection") is not None
+    if circuit_info.get("has_netlist"):
+        pullup_confirmed = bool(
+            circuit_info.get("sda_pullup_complete") is True
+            and circuit_info.get("scl_pullup_complete") is True
+        )
+    else:
+        pullup_confirmed = bool(
+            circuit_info.get("pullup_ohm") is not None
+            or circuit_info.get("pullup_populated") is False
+        )
+    needs_sdo_pullup_followup = (not sdo_confirmed) or (not pullup_confirmed)
+
+    def _sdo_pullup_question() -> FollowUpQuestion:
+        return FollowUpQuestion(
+            id="q_sdo_pullup",
+            question="BME280 的 SDO 腳位接去哪裡，且 SDA / SCL 是否有外接上拉電阻（阻值多少）？",
+            why_needed="分別確認實體 SDO 接線（0x76 vs 0x77）以及 SDA／SCL 兩路完整上拉阻值，方能以 UM10204 評估 RC 上升沿與安全門檻。",
+            suggested_options=[
+                "SDO=GND (0x76)，上拉電阻為 47kΩ 故障檔（+470pF）",
+                "SDO=GND (0x76)，未接外部上拉電阻（OPEN）",
+                "SDO=GND (0x76)，已接 4.7kΩ 正常上拉",
+            ],
+            target_layer=2,
+        )
+
     if current_layer == 1:
         missing.extend(["硬體 SDO 腳位與 SDA/SCL 上拉電阻狀態（netlist.json 或人工確認）", "TP1 (SDA) / TP2 (SCL) 實測示波器波形 CSV"])
-        questions.append(
-            FollowUpQuestion(
-                id="q_sdo_pullup",
-                question="BME280 的 SDO 腳位接去哪裡，且 SDA / SCL 是否有外接上拉電阻（阻值多少）？",
-                why_needed="確認實體 I2C 地址（0x76 vs 0x77）並以 UM10204 估算 RC 上升沿。",
-                suggested_options=[
-                    "SDO=GND (0x76)，上拉電阻為 47kΩ 故障檔（+470pF）",
-                    "SDO=GND (0x76)，未接外部上拉電阻（OPEN）",
-                    "SDO=GND (0x76)，已接 4.7kΩ 正常上拉",
-                ],
-                target_layer=2,
-            )
-        )
+        questions.append(_sdo_pullup_question())
         if cfg_addr:
             causal_chain.append(
                 WhatIfCausalItem(
@@ -518,6 +659,10 @@ def _build_i2c_narrative(state: dict[str, Any], code_info: dict[str, Any], circu
             + " 因尚未收到硬體 Netlist 與示波器波形，請先回覆追問確認 SDO 腳位與板載上拉狀態，再補傳波形 CSV 收斂證據。"
         )
     else:
+        if needs_sdo_pullup_followup:
+            missing.append("完整的硬體 SDO 腳位接線與 SDA／SCL 雙路上拉電阻狀態（netlist.json 或人工確認）")
+            questions.append(_sdo_pullup_question())
+
         if state["addr_mismatch"]:
             target_fix = expected_addr or "0x76"
             causal_chain.append(
@@ -534,7 +679,7 @@ def _build_i2c_narrative(state: dict[str, Any], code_info: dict[str, Any], circu
                     domain="software",
                     action=f"將 {code_file} 第 {addr_line} 行的 I2C 地址對齊硬體設定（改為 {target_fix}）",
                     rationale="對齊硬體 SDO 腳位地址，消除第 9 位 NACK。",
-                    evidence_ids=[eid for eid in (ev_code, ev_circuit, ev_wf, ev_ds) if eid],
+                    evidence_ids=[eid for eid in (ev_code, state.get("ev_addr_hw") or ev_circuit, ev_wf, ev_ds) if eid],
                     target_label=f"{code_file}:L{addr_line}",
                     highlight_target=CodeLineHighlight(file=code_file, line=addr_line),
                 )
@@ -551,12 +696,24 @@ def _build_i2c_narrative(state: dict[str, Any], code_info: dict[str, Any], circu
                     effect=(
                         f"UM10204 (0.3–0.7 VDD) 實測上升時間達 {wf_rise_um_ns:g} ns"
                         if wf_rise_um_ns is not None
-                        else f"理論上升時間高達 {theo_tr_ns:g} ns"
+                        else (
+                            "SDA 實測高電平峰值未達 0.7 VDD 邏輯高電平門檻"
+                            if state["failed_vih"]
+                            else (
+                                f"理論上升時間高達 {theo_tr_ns:g} ns"
+                                if theo_tr_ns is not None
+                                else "I2C 上升沿時序不符 UM10204 規範"
+                            )
+                        )
                     ),
                     consequence=f"違反 NXP UM10204 {mode_label} ≤ {spec_limit_ns:g} ns 時序規範",
                     severity="high" if state["has_layer3"] else "medium",
                 )
             )
+            rc_ev_ids: list[str] = []
+            for eid in (*(state.get("rc_source_evs") or [ev_circuit]), ev_wf, ev_ds):
+                if eid and eid not in rc_ev_ids:
+                    rc_ev_ids.append(eid)
             if state["allow_pullup_mod"]:
                 actions.append(
                     RecommendedAction(
@@ -564,7 +721,7 @@ def _build_i2c_narrative(state: dict[str, Any], code_info: dict[str, Any], circu
                         domain="hardware",
                         action="確認斷電且無重複板載上拉後，將 Zone A 上拉跳帽 J_PU 切至 4.7 kΩ 檔位（並以 I2C 計算器覆核 I_OL ≤ 3 mA）",
                         rationale=f"降低 R_p·C_b 時間常數，將 0.3–0.7 VDD 上升時間壓回 ≤ {spec_limit_ns:g} ns。",
-                        evidence_ids=[eid for eid in (ev_circuit, ev_wf, ev_ds) if eid],
+                        evidence_ids=rc_ev_ids,
                         recommended_calc="i2c",
                     )
                 )
@@ -574,10 +731,24 @@ def _build_i2c_narrative(state: dict[str, Any], code_info: dict[str, Any], circu
                         priority=len(actions) + 1,
                         domain="measurement",
                         action="先確認感測器模組是否已有內建板載上拉電阻並核對實際線路與等效阻抗，確認前暫停修改硬體",
-                        rationale="安全門檻：未確認完整上拉拓撲或已知存在板載上拉時，禁止直接建議並聯／改接電阻。",
-                        evidence_ids=[eid for eid in (ev_circuit, ev_wf, ev_ds) if eid],
+                        rationale="安全門檻：未明確確認無板載上拉（onboard_pullup_confirmed=no）、存在來源衝突或未驗完上拉拓撲與 I_OL ≤ 3 mA 前，禁止直接建議並聯／改接電阻。",
+                        evidence_ids=rc_ev_ids,
                     )
                 )
+                if state["onboard_pullup_confirmed"] == "unknown":
+                    questions.append(
+                        FollowUpQuestion(
+                            id="q_onboard_pullup",
+                            question="請確認感測器模組（如 BME280 分線板）是否已有內建板載上拉電阻？",
+                            why_needed="安全門檻需先確認無衝突板載上拉電阻且並聯後 I_OL ≤ 3 mA，才能建議修改或切換 4.7 kΩ 上拉。",
+                            suggested_options=[
+                                "已確認無板載上拉（onboard_pullup=no）",
+                                "模組已有板載上拉（onboard_pullup=yes）",
+                                "尚未確認，需先斷電量測",
+                            ],
+                            target_layer=3,
+                        )
+                    )
 
         if current_layer == 2:
             missing.append("TP1 (SDA) / TP2 (SCL) 實測示波器波形 CSV")
@@ -590,21 +761,36 @@ def _build_i2c_narrative(state: dict[str, Any], code_info: dict[str, Any], circu
                     target_layer=3,
                 )
             )
+            l2_meas_ev_ids: list[str] = []
+            for eid in (*(state.get("rc_source_evs") or []), ev_circuit, state.get("ev_qa"), ev_ds):
+                if eid and eid not in l2_meas_ev_ids:
+                    l2_meas_ev_ids.append(eid)
             actions.append(
                 RecommendedAction(
                     priority=len(actions) + 1,
                     domain="measurement",
                     action="於 TP1 (SDA) 與 TP2 (SCL) 擷取示波器波形並匯入 CSV（探棒設 10×、地線夾僅夾 GND）",
                     rationale="以實測物理波形將診斷推進至 High Evidence。",
-                    evidence_ids=[eid for eid in (ev_circuit, ev_ds) if eid],
+                    evidence_ids=l2_meas_ev_ids,
                     target_label="通用波形與量測",
                 )
             )
-            summary = (
-                "【Layer 2 中證據強度】已完成程式碼與硬體拓撲交叉比對"
-                + ("，鎖定 I2C 地址衝突與上拉阻值風險；" if (state["addr_mismatch"] and state["rise_failed"]) else "；")
-                + "請補傳 TP1/TP2 示波器 CSV 完成 Layer 3 物理驗證。"
-            )
+            if circuit_info["has_netlist"]:
+                summary = (
+                    "【Layer 2 中證據強度】已完成程式碼與硬體拓撲交叉比對"
+                    + ("，鎖定 I2C 地址衝突與上拉阻值風險；" if (state["addr_mismatch"] and state["rise_failed"]) else "；")
+                    + "請補傳 TP1/TP2 示波器 CSV 完成 Layer 3 物理驗證。"
+                )
+            elif circuit_info.get("has_bom"):
+                summary = (
+                    "【Layer 2 中證據強度】已匯入嘉立創／EasyEDA BOM 元件規格參考（尚未提供接線網表拓撲，無法判定實際 SDO 與上拉接線）；"
+                    "請補傳 netlist.json 與 TP1/TP2 示波器 CSV 完成完整驗證。"
+                )
+            else:
+                summary = (
+                    "【Layer 2 中證據強度】已納入使用者硬體問答／手動量測資訊（尚未提供完整接線網表拓撲）；"
+                    "請補傳 netlist.json 與 TP1/TP2 示波器 CSV 完成 Layer 3 物理驗證。"
+                )
         else:
             if not actions:
                 actions.append(
@@ -678,6 +864,7 @@ def solve_i2c_zone_a(
     manual_measurements: list[dict[str, Any]],
     qa_answers: dict[str, str],
     onboard_pullup_confirmed: str = "unknown",
+    has_layer2: bool | None = None,
 ) -> dict[str, Any]:
     """Run deterministic Zone A I2C solver strictly prior to LLM synthesis."""
     state = _evaluate_i2c_state(
@@ -687,6 +874,7 @@ def solve_i2c_zone_a(
         manual_measurements=manual_measurements,
         qa_answers=qa_answers,
         onboard_pullup_confirmed=onboard_pullup_confirmed,
+        has_layer2=has_layer2,
     )
     narrative = _build_i2c_narrative(state, code_info, circuit_info)
     return {
@@ -694,6 +882,7 @@ def solve_i2c_zone_a(
         "recommended_calculator": "i2c",
         "current_layer": state["current_layer"],
         "evidence_strength": state["strength"],
+        "ledger": state["ledger"],
         "evidence_items": state["ledger"].items,
         "deterministic_findings": state["findings"],
         "allow_pullup_modification": state["allow_pullup_mod"],

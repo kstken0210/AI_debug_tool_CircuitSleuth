@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import math
+import re
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -52,8 +53,20 @@ _ALLOWED_RULES: frozenset[str] = frozenset(
         "can_termination_topology",
         "mosfet_vgs_condition",
         "generic_intake_check",
+        "esp32_strapping_pin_check",
+        "esp32_adc2_wifi_conflict",
+        "uart_wiring_and_baud_check",
+        "esp32_gpio_overvoltage_check",
     }
 )
+_FINDING_STATUS_PRIORITY: dict[str, int] = {
+    "FAIL": 0,
+    "MISMATCH": 1,
+    "WARN": 2,
+    "PASS": 3,
+    "PENDING": 4,
+}
+_EVIDENCE_ID_RE = re.compile(r"\AE\d{2,4}\Z")
 
 
 class OutboundCodeMetrics(BaseModel):
@@ -97,7 +110,7 @@ class OutboundWaveformMetrics(BaseModel):
     is_fault: bool = False
 
 
-EvidenceIdStr = Annotated[str, Field(pattern=r"\AE\d{2}\z")]
+EvidenceIdStr = Annotated[str, Field(pattern=r"\AE\d{2,4}\z")]
 
 
 class OutboundEvidenceIndex(BaseModel):
@@ -178,6 +191,73 @@ def extract_symptom_tags(text: str) -> list[str]:
     return tags or ["hardware_debug_general"]
 
 
+def _select_prioritized_outbound_evidence_and_findings(
+    evidence_items: list[EvidenceItem],
+    deterministic_findings: list[DeterministicFinding],
+    *,
+    max_evidence: int = 32,
+    max_findings: int = 32,
+    max_refs_per_finding: int = 16,
+) -> tuple[list[EvidenceItem], list[OutboundFindingSummary]]:
+    """Select <= 32 outbound evidence items prioritizing active FAIL/MISMATCH/WARN findings while preserving ref integrity.
+
+    Supports E01-E9999 so a high-priority FAIL referencing E100 in a large ledger is retained cleanly without
+    failing schema validation or dangling references.
+    """
+    ev_by_id: dict[str, EvidenceItem] = {
+        ev.id: ev for ev in evidence_items if isinstance(ev.id, str) and _EVIDENCE_ID_RE.fullmatch(ev.id)
+    }
+
+    # Order findings deterministically: FAIL -> MISMATCH -> WARN -> PASS -> PENDING, preserving original order inside ties
+    indexed_findings = list(enumerate(deterministic_findings))
+    indexed_findings.sort(key=lambda pair: (_FINDING_STATUS_PRIORITY.get(pair[1].status, 5), pair[0]))
+
+    selected_ids: list[str] = []
+    selected_set: set[str] = set()
+    kept_findings_indexed: list[tuple[int, OutboundFindingSummary]] = []
+
+    for orig_idx, finding in indexed_findings:
+        if len(kept_findings_indexed) >= max_findings:
+            break
+        valid_refs = [eid for eid in finding.evidence_ids if eid in ev_by_id][:max_refs_per_finding]
+        if not valid_refs:
+            continue
+        # Ensure at least one valid ref fits inside max_evidence budget; take as many refs as budget allows
+        fitted_refs: list[str] = []
+        for eid in valid_refs:
+            if eid in selected_set:
+                fitted_refs.append(eid)
+            elif len(selected_ids) < max_evidence:
+                selected_ids.append(eid)
+                selected_set.add(eid)
+                fitted_refs.append(eid)
+        if not fitted_refs:
+            continue
+        kept_findings_indexed.append(
+            (
+                orig_idx,
+                OutboundFindingSummary(
+                    rule=finding.rule if finding.rule in _ALLOWED_RULES else "generic_intake_check",
+                    status=finding.status,
+                    evidence_ids=fitted_refs,
+                ),
+            )
+        )
+
+    # Fill any remaining slots up to max_evidence from ledger order
+    for ev in evidence_items:
+        if len(selected_ids) >= max_evidence:
+            break
+        if ev.id in ev_by_id and ev.id not in selected_set:
+            selected_ids.append(ev.id)
+            selected_set.add(ev.id)
+
+    # Restore original finding ordering for clean deterministic output
+    kept_findings_indexed.sort(key=lambda pair: pair[0])
+    selected_items = [ev_by_id[eid] for eid in selected_ids]
+    return selected_items, [f for _, f in kept_findings_indexed]
+
+
 def build_outbound_deidentified_context(
     *,
     domain: ProblemDomain,
@@ -199,6 +279,11 @@ def build_outbound_deidentified_context(
 
     ack_raw = waveform_info.get("decoded_ack")
     ack_clean = ack_raw if ack_raw in ("ACK", "NACK") else None
+
+    selected_evidence, selected_findings = _select_prioritized_outbound_evidence_and_findings(
+        evidence_items,
+        deterministic_findings,
+    )
 
     model = OutboundDeidentifiedContext(
         domain=domain,
@@ -245,7 +330,7 @@ def build_outbound_deidentified_context(
             decoded_ack=ack_clean,  # type: ignore[arg-type]
             is_fault=bool(waveform_info.get("is_fault")),
         ),
-        valid_evidence_ids=[ev.id for ev in evidence_items[:32]],
+        valid_evidence_ids=[ev.id for ev in selected_evidence],
         evidence_index=[
             OutboundEvidenceIndex(
                 id=ev.id,
@@ -253,15 +338,8 @@ def build_outbound_deidentified_context(
                 source_type=ev.source_type,
                 source_tier=ev.source_tier,
             )
-            for ev in evidence_items[:32]
+            for ev in selected_evidence
         ],
-        deterministic_findings=[
-            OutboundFindingSummary(
-                rule=f.rule if f.rule in _ALLOWED_RULES else "generic_intake_check",
-                status=f.status,
-                evidence_ids=[eid for eid in f.evidence_ids if eid.startswith("E")][:16],
-            )
-            for f in deterministic_findings[:32]
-        ],
+        deterministic_findings=selected_findings,
     )
     return model.model_dump(exclude_none=True)

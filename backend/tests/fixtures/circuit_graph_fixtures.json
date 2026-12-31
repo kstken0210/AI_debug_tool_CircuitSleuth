@@ -1,0 +1,114 @@
+{
+  "description": "Independent Role 3 compatibility fixtures covering legacy reports (no circuit_graph), normal, hotspot-mapped, partial, and truncated graphs.",
+  "legacy_report_without_circuit_graph": {
+    "project_id": "proj_legacy_001",
+    "domain": "i2c",
+    "recommended_calculator": "i2c_pullup",
+    "current_layer": 1,
+    "evidence_strength": "Low",
+    "evidence_items": [
+      {
+        "id": "E01",
+        "category": "confirmed_fact",
+        "source_type": "code",
+        "location": "src/main.cpp:L10",
+        "source_tier": "project_source",
+        "summary": "Configured I2C address 0x77 at 100 kHz."
+      }
+    ],
+    "deterministic_findings": [
+      {
+        "rule": "i2c_address_check",
+        "label": "Code vs Netlist vs Waveform Address",
+        "status": "PENDING",
+        "configured": "0x77",
+        "detail": "Awaiting hardware netlist or SDO confirmation.",
+        "evidence_ids": ["E01"]
+      }
+    ],
+    "extracted_code_params": [],
+    "diagnosis_summary": "Layer 1 cold-start report without circuit_graph.",
+    "what_if_causal_chain": [],
+    "recommended_actions": [
+      {
+        "priority": 1,
+        "domain": "measurement",
+        "action": "Confirm SDO pin connection and upload netlist.json.",
+        "rationale": "Hardware topology required before ruling on address mismatch.",
+        "evidence_ids": ["E01"]
+      }
+    ],
+    "missing_information": ["netlist.json"],
+    "follow_up_questions": [
+      {
+        "id": "q_sdo",
+        "question": "Is U2.SDO wired to GND or 3V3?",
+        "why_needed": "Determines expected 7-bit I2C address (0x76 vs 0x77).",
+        "suggested_options": ["GND (0x76)", "3V3 (0x77)"],
+        "target_layer": 2
+      }
+    ],
+    "warnings": [],
+    "updated_at": "12:00:00",
+    "mode": "live"
+  },
+  "normal_graph_unmapped_hotspots": {
+    "completeness": "complete",
+    "source": "netlist_json",
+    "nodes": [
+      {"id": "node:R_PU", "ref": "R_PU", "label": "R_PU (47k)", "part": "47k", "category": "resistor", "status": "fail"},
+      {"id": "node:U1", "ref": "U1", "label": "U1 (ESP32-WROOM)", "part": "ESP32-WROOM", "category": "mcu", "status": "neutral"},
+      {"id": "node:U2", "ref": "U2", "label": "U2 (BME280)", "part": "BME280", "category": "sensor", "status": "fail"}
+    ],
+    "nets": [
+      {"id": "net:3V3", "name": "3V3", "status": "neutral"},
+      {"id": "net:GND", "name": "GND", "status": "neutral"},
+      {"id": "net:SCL", "name": "SCL", "status": "fail"},
+      {"id": "net:SDA", "name": "SDA", "status": "fail"}
+    ],
+    "edges": [
+      {"id": "edge:R_PU:1:3V3", "node_id": "node:R_PU", "pin": "1", "net_id": "net:3V3", "status": "fail"},
+      {"id": "edge:R_PU:2:SDA", "node_id": "node:R_PU", "pin": "2", "net_id": "net:SDA", "status": "fail"},
+      {"id": "edge:U1:GPIO21:SDA", "node_id": "node:U1", "pin": "GPIO21", "net_id": "net:SDA", "status": "fail"},
+      {"id": "edge:U2:SDA:SDA", "node_id": "node:U2", "pin": "SDA", "net_id": "net:SDA", "status": "fail"},
+      {"id": "edge:U2:SDO:GND", "node_id": "node:U2", "pin": "SDO", "net_id": "net:GND", "status": "fail"}
+    ],
+    "fault_node_ids": ["node:R_PU", "node:U2"],
+    "fault_net_ids": ["net:SCL", "net:SDA"],
+    "evidence_ids": ["E01", "E02"]
+  },
+  "hotspot_mapped_graph": {
+    "completeness": "complete",
+    "source": "netlist_json",
+    "nodes": [
+      {"id": "node:J_PU", "ref": "J_PU", "label": "J_PU (47k)", "part": "47k", "category": "resistor", "status": "fail", "hotspot_id": "J_PU"},
+      {"id": "node:U2", "ref": "U2", "label": "U2 (BME280)", "part": "BME280", "category": "sensor", "status": "fail"}
+    ],
+    "nets": [
+      {"id": "net:SDA", "name": "SDA", "status": "fail", "hotspot_id": "TP1"}
+    ],
+    "edges": [
+      {"id": "edge:J_PU:2:SDA", "node_id": "node:J_PU", "pin": "2", "net_id": "net:SDA", "status": "fail"},
+      {"id": "edge:U2:SDA:SDA", "node_id": "node:U2", "pin": "SDA", "net_id": "net:SDA", "status": "fail"}
+    ],
+    "fault_node_ids": ["node:J_PU", "node:U2"],
+    "fault_net_ids": ["net:SDA"],
+    "evidence_ids": ["E01", "E02"]
+  },
+  "partial_graph_fixture": {
+    "completeness": "partial",
+    "source": "netlist_json",
+    "nodes": [
+      {"id": "node:U1", "ref": "U1", "label": "U1", "part": "", "category": "ic", "status": "neutral"}
+    ],
+    "nets": [
+      {"id": "net:SDA", "name": "SDA", "status": "neutral"}
+    ],
+    "edges": [
+      {"id": "edge:U1:GPIO21:SDA", "node_id": "node:U1", "pin": "GPIO21", "net_id": "net:SDA", "status": "neutral"}
+    ],
+    "fault_node_ids": [],
+    "fault_net_ids": [],
+    "evidence_ids": ["E01"]
+  }
+}
