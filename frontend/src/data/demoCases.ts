@@ -1,9 +1,16 @@
 import {
+  CalculatorContextSeed,
+  CircuitGraph,
+  CircuitGraphEdge,
+  CircuitGraphNet,
+  CircuitGraphNode,
+  CircuitGraphStatus,
   DemoPresetCase,
   DiagnosisReport,
   DynamicMetric,
   ExtractedCodeParam,
   FirmwareFile,
+  HardwareFileItem,
   ProblemDomain,
   UniversalWaveform,
   WaveformChannel,
@@ -405,10 +412,10 @@ monitor_speed = 115200`,
         id: 'hw_net',
         name: 'zone_a_i2c_netlist.json',
         kind: 'netlist',
-        size_label: '1.2 KB',
+        size_label: '1.3 KB',
         parse_status: 'parsed',
         trust_tier: 'project_eda',
-        summary: '4 元件 · 4 網路 — U2.SDO 接 GND (0x76)，J_PU 上拉為 47kΩ 並聯 470pF',
+        summary: '5 元件 · 4 網路 — U2.SDO 接 GND (0x76)，SDA/SCL 雙獨立 47kΩ 上拉並聯 470pF',
         raw_content: `{
   "board": "CircuitSleuth Fault Board v1.0",
   "zone": "Zone A - I2C",
@@ -416,16 +423,31 @@ monitor_speed = 115200`,
   "components": [
     { "ref": "U1", "part": "ESP32-WROOM-32", "type": "mcu" },
     { "ref": "U2", "part": "BME280", "type": "sensor", "default_i2c_addr": "0x76", "sdo_pin": "GND" },
-    { "ref": "R_PU1", "part": "47k", "type": "resistor", "note": "Fault jumper selected" },
-    { "ref": "C_BUS", "part": "470pF", "type": "capacitor", "note": "Simulated bus capacitance" }
+    { "ref": "R_PU_SDA", "part": "47k", "type": "resistor", "populated": true, "note": "Fault jumper SDA" },
+    { "ref": "R_PU_SCL", "part": "47k", "type": "resistor", "populated": true, "note": "Fault jumper SCL" },
+    { "ref": "C_BUS", "part": "470pF", "type": "capacitor", "populated": true, "note": "Simulated bus capacitance" }
   ],
   "nets": {
-    "SDA": ["U1.GPIO21", "U2.SDA", "R_PU1.2", "C_BUS.1", "TP1"],
-    "SCL": ["U1.GPIO22", "U2.SCL", "TP2"],
-    "3V3": ["U1.3V3", "U2.VDD", "R_PU1.1"],
+    "SDA": ["U1.GPIO21", "U2.SDA", "R_PU_SDA.2", "C_BUS.1", "TP1"],
+    "SCL": ["U1.GPIO22", "U2.SCL", "R_PU_SCL.2", "TP2"],
+    "3V3": ["U1.3V3", "U2.VDD", "R_PU_SDA.1", "R_PU_SCL.1"],
     "GND": ["U1.GND", "U2.GND", "U2.SDO", "C_BUS.2", "TP_GND_A"]
   }
 }`,
+      },
+      {
+        id: 'hw_bom',
+        name: 'zone_a_jlcpcb_bom.csv',
+        kind: 'bom',
+        size_label: '0.4 KB',
+        parse_status: 'parsed',
+        trust_tier: 'project_eda',
+        summary: '嘉立創／EasyEDA BOM CSV（已驗證 5 個位號 · 含 LCSC 編號與封裝資訊）',
+        raw_content: `Comment,Designator,Footprint,LCSC Part #
+ESP32-WROOM-32,U1,MODULE_ESP32-WROOM-32,C701341
+BME280,U2,LGA-8_2.5x2.5mm,C92489
+47k,R_PU_SDA R_PU_SCL,R0805,C17714
+470pF,C_BUS,C0805,C1792`,
       },
       {
         id: 'hw_sch',
@@ -481,6 +503,148 @@ monitor_speed = 115200`,
       { id: 'i2', text: '確認 U2.SDO 腳位接線（GND = 0x76 / 3.3V = 0x77）', detail: '對照 src/main.cpp 第 11 行設定' },
       { id: 'i3', text: '檢查 J_PU 上拉電阻是否位於 4.7kΩ 正常檔', detail: '排除 47kΩ 過大上拉或懸空' },
       { id: 'i4', text: '於 TP1/TP2 重抓示波器波形驗證 Rise Time < 1000 ns 與 ACK', detail: '上傳修復後的 CSV 閉環驗證' },
+    ],
+  },
+
+  {
+    id: 'case_pinmap',
+    label: 'ESP32 GPIO34 腳位錯配',
+    short_tag: 'PinMap · Zone B',
+    board_label: 'Zone B · ESP32 GPIO34 (Input-Only)',
+    domain: 'generic',
+    recommended_calculator: 'led',
+    symptom: '編譯燒錄完全正常，但 LED 負載永遠不亮，量測 TP3 沒有任何電平變化。',
+    firmware_files: [
+      {
+        path: 'src/led_test.cpp',
+        language: 'cpp',
+        flagged_line: 6,
+        content: `#include <Arduino.h>
+
+// CircuitSleuth Fault Board v1.0 - Zone B (Pin Mapping)
+#define LED_OUT_PIN  34
+
+void setup() {
+  pinMode(LED_OUT_PIN, OUTPUT);     // [BUG] GPIO34 is Input-Only on ESP32!
+  digitalWrite(LED_OUT_PIN, HIGH);
+}
+
+void loop() {
+  digitalWrite(LED_OUT_PIN, !digitalRead(LED_OUT_PIN));
+  delay(500);
+}`,
+      },
+      {
+        path: 'include/board_pins.h',
+        language: 'h',
+        content: `#pragma once
+// Zone B Jumper J_PIN: GPIO18 (OK bidirectional) vs GPIO34 (Fault input-only)
+#define LED_SAFE_PIN   18
+#define LED_FAULT_PIN  34`,
+      },
+    ],
+    hardware_files: [
+      {
+        id: 'pin_net',
+        name: 'zone_b_pinmap_netlist.json',
+        kind: 'netlist',
+        size_label: '0.8 KB',
+        parse_status: 'parsed',
+        trust_tier: 'project_eda',
+        summary: '輸出 LED 負載經跳帽連接至 U1.GPIO34（ESP32 Input-Only 腳位）',
+        raw_content: `{
+  "board": "CircuitSleuth Fault Board v1.0",
+  "zone": "Zone B - PinMap",
+  "vcc_v": 3.3,
+  "components": [
+    { "ref": "U1", "part": "ESP32-WROOM-32", "type": "mcu" },
+    { "ref": "LED1", "part": "Red LED", "type": "led" },
+    { "ref": "R_LED", "part": "330", "type": "resistor" }
+  ],
+  "nets": {
+    "PIN_SIG": ["U1.GPIO34", "R_LED.1", "TP3"],
+    "LED_A": ["R_LED.2", "LED1.A"],
+    "GND": ["U1.GND", "LED1.K", "TP_GND_B"]
+  }
+}`,
+      },
+      {
+        id: 'pin_ds',
+        name: 'ESP32-WROOM-32_datasheet.pdf',
+        kind: 'datasheet',
+        size_label: '1.1 MB',
+        parse_status: 'indexed',
+        trust_tier: 'official_datasheet',
+        summary: 'Espressif 官方規格書（p.10：GPIO34/35/36/39 僅支援輸入，無輸出驅動電路）',
+      },
+    ],
+    manual_measurements: [
+      { id: 'pm1', node: 'TP3 (PIN_SIG)', metric: '輸出電平 DCV', value: '0.01', unit: 'V', instrument: '萬用表' },
+    ],
+    waveform_fault: {
+      filename: 'zone_b_gpio34_flat.csv',
+      domain: 'generic',
+      protocol_label: 'GPIO Output Check (TP3 · GPIO34)',
+      sample_count: 100,
+      time_us: Array.from({ length: 100 }, (_, i) => i * 10),
+      channels: [
+        {
+          id: 'tp3',
+          name: 'CH1: TP3 (GPIO34)',
+          unit: 'V',
+          color: '#1D4ED8',
+          y_min: 0,
+          y_max: 3.6,
+          values: Array.from({ length: 100 }, (_, i) => Number((0.02 + Math.sin(i) * 0.008).toFixed(3))),
+        },
+      ],
+      metrics: [
+        { label: 'TP3 峰值電壓', value: '0.03 V', subtext: '預期應翻轉至 3.3V', status: 'fail' },
+        { label: '目標腳位', value: 'GPIO34', subtext: 'ESP32 Input-Only', status: 'fail' },
+        { label: '建議改接腳位', value: 'GPIO18', subtext: '支援完整推挽輸出', status: 'pass' },
+        { label: '編譯狀態', value: '0 錯誤', subtext: '硬體限制不會在編譯期報錯', status: 'warn' },
+      ],
+      annotations: [{ start_us: 100, end_us: 850, label: '恆定低電平（無輸出驅動級）', severity: 'fail' }],
+      probe_hint: '量測點：TP3 (PIN_SIG) 與 GND',
+      is_fault: true,
+    },
+    waveform_ok: {
+      filename: 'zone_b_gpio18_ok.csv',
+      domain: 'generic',
+      protocol_label: 'GPIO Output Check (TP3 · GPIO18)',
+      sample_count: 100,
+      time_us: Array.from({ length: 100 }, (_, i) => i * 10),
+      channels: [
+        {
+          id: 'tp3',
+          name: 'CH1: TP3 (GPIO18)',
+          unit: 'V',
+          color: '#1D4ED8',
+          y_min: 0,
+          y_max: 3.6,
+          values: Array.from({ length: 100 }, (_, i) => (i % 40 < 20 ? 3.28 : 0.04)),
+        },
+      ],
+      metrics: [
+        { label: 'TP3 峰值電壓', value: '3.28 V', subtext: '正常方波翻轉', status: 'pass' },
+        { label: '目標腳位', value: 'GPIO18', subtext: '雙向推挽輸出', status: 'pass' },
+        { label: 'LED 電流估算', value: '3.9 mA', subtext: '330Ω 限流安全', status: 'pass' },
+        { label: '狀態', value: 'PASS', subtext: '輸出正常', status: 'pass' },
+      ],
+      annotations: [{ start_us: 200, end_us: 600, label: '0V / 3.3V 正常翻轉', severity: 'pass' }],
+      probe_hint: '量測點：TP3 (PIN_SIG) 與 GND',
+      is_fault: false,
+    },
+    probe_pins: [
+      { pin: 'TP3 · PIN_SIG', desc: '輸出負載訊號測點（正常應在 0V / 3.3V 翻轉）' },
+      { pin: 'J_PIN 跳帽', desc: '切換 GPIO34（Input-Only 故障）vs GPIO18（正常）' },
+      { pin: 'U1.GPIO34–39', desc: 'ESP32 官方規格僅支援輸入，無輸出驅動級' },
+      { pin: 'R_LED 330Ω', desc: 'LED 限流電阻' },
+    ],
+    sop_items: [
+      { id: 'p1', text: '檢查程式碼 pinMode(..., OUTPUT) 是否誤用 ESP32 GPIO34/35/36/39', detail: '這些腳位硬體上僅支援輸入，編譯不會報錯' },
+      { id: 'p2', text: '對照 Netlist 確認實體跳帽 J_PIN 連接的 MCU 腳位與程式碼一致', detail: '跨文件比對 Code 與硬體接線' },
+      { id: 'p3', text: '將跳帽與程式碼改為 GPIO18，以萬用表重測 TP3 確認 0V/3.3V 翻轉', detail: '閉環驗證輸出恢復正常' },
     ],
   },
 
@@ -822,17 +986,273 @@ export function parseUniversalCsv(
 }
 
 // ---------------------------------------------------------------------------
-// 4. Context-Aware Report Builder (adapts cleanly to I2C, CAN, MOSFET, Generic!)
+// 4. Deterministic Mock CircuitGraph Builder & Helpers (PR #2 Contract Parity)
+// ---------------------------------------------------------------------------
+
+export function buildMockCircuitGraph(
+  hardwareFiles: HardwareFileItem[],
+  faultRefs: string[],
+  faultNets: string[],
+  evidenceIds: string[]
+): CircuitGraph | null {
+  const netlistFile = hardwareFiles.find(
+    (f) => f.kind === 'netlist' && Boolean(f.raw_content)
+  )
+  if (!netlistFile?.raw_content) return null
+
+  let parsed: {
+    components?: Array<{ ref?: string; part?: string; type?: string }>
+    nets?: Record<string, string[]>
+  }
+  try {
+    parsed = JSON.parse(netlistFile.raw_content)
+  } catch {
+    return null
+  }
+
+  const components = Array.isArray(parsed.components) ? parsed.components : []
+  const netsObj =
+    parsed.nets && typeof parsed.nets === 'object' ? parsed.nets : {}
+  if (components.length === 0 && Object.keys(netsObj).length === 0) {
+    return null
+  }
+
+  const faultRefSet = new Set(faultRefs.map((r) => r.toUpperCase()))
+  const faultNetSet = new Set(faultNets.map((n) => n.toUpperCase()))
+
+  const nodes: CircuitGraphNode[] = []
+  const nodeIdByRef = new Map<string, string>()
+
+  for (const c of components) {
+    const ref = String(c.ref || '').trim()
+    if (!ref) continue
+    const id = `node:${ref.toUpperCase()}`
+    const status: CircuitGraphStatus = faultRefSet.has(ref.toUpperCase())
+      ? 'fail'
+      : 'neutral'
+    nodes.push({
+      id,
+      ref,
+      label: `${ref}${c.part ? ` (${c.part})` : ''}`,
+      part: String(c.part || ''),
+      category: String(c.type || 'unknown'),
+      status,
+    })
+    nodeIdByRef.set(ref.toUpperCase(), id)
+  }
+
+  const nets: CircuitGraphNet[] = []
+  const edges: CircuitGraphEdge[] = []
+  const faultNodeIds = new Set<string>()
+  const faultNetIds = new Set<string>()
+
+  for (const n of nodes) {
+    if (n.status === 'fail') faultNodeIds.add(n.id)
+  }
+
+  for (const [netName, pins] of Object.entries(netsObj)) {
+    const netId = `net:${netName.toUpperCase()}`
+    const isNetFault = faultNetSet.has(netName.toUpperCase())
+    nets.push({
+      id: netId,
+      name: netName,
+      status: isNetFault ? 'fail' : 'neutral',
+    })
+    if (isNetFault) faultNetIds.add(netId)
+
+    if (!Array.isArray(pins)) continue
+    for (const rawPin of pins) {
+      const dotIdx = String(rawPin).indexOf('.')
+      const refPart = (dotIdx >= 0 ? String(rawPin).slice(0, dotIdx) : String(rawPin)).trim()
+      const pinPart = (dotIdx >= 0 ? String(rawPin).slice(dotIdx + 1) : 'PIN').trim()
+      if (!refPart) continue
+
+      let nodeId = nodeIdByRef.get(refPart.toUpperCase())
+      if (!nodeId) {
+        // Test points / implicit pads
+        nodeId = `node:${refPart.toUpperCase()}`
+        nodes.push({
+          id: nodeId,
+          ref: refPart,
+          label: refPart,
+          part: refPart.toUpperCase().startsWith('TP') ? 'Test Point' : 'Connector',
+          category: 'pad',
+          status: 'neutral',
+        })
+        nodeIdByRef.set(refPart.toUpperCase(), nodeId)
+      }
+
+      edges.push({
+        id: `edge:${nodeId}_${pinPart}_${netId}`,
+        node_id: nodeId,
+        pin: pinPart,
+        net_id: netId,
+        status: isNetFault || faultNodeIds.has(nodeId) ? 'fail' : 'neutral',
+      })
+    }
+  }
+
+  return {
+    completeness: 'complete',
+    source: 'netlist_json',
+    nodes,
+    nets,
+    edges,
+    fault_node_ids: Array.from(faultNodeIds),
+    fault_net_ids: Array.from(faultNetIds),
+    evidence_ids: evidenceIds,
+  }
+}
+
+export function buildCalculatorSeed(
+  activeCase: DemoPresetCase,
+  report: DiagnosisReport
+): CalculatorContextSeed {
+  const isFixed = report.deterministic_findings.every((f) => f.status === 'PASS')
+  switch (activeCase.domain) {
+    case 'i2c':
+      return {
+        domain: 'i2c',
+        sourceLabel: activeCase.label,
+        i2c: {
+          rpKohm: isFixed ? 4.7 : 47,
+          cbPf: isFixed ? 100 : 470,
+          vcc: 3.3,
+          recommendedRpKohm: 4.7,
+          recommendedCbPf: 100,
+        },
+      }
+    case 'can':
+      return {
+        domain: 'can',
+        sourceLabel: activeCase.label,
+        can: {
+          count: isFixed ? 2 : 0,
+          rEach: 120,
+          recommendedCount: 2,
+        },
+      }
+    case 'mosfet':
+      return {
+        domain: 'mosfet',
+        sourceLabel: activeCase.label,
+        mosfet: {
+          idA: 1.5,
+          rdsMohm: isFixed ? 30 : 44,
+          vgsDrive: 3.3,
+          vgsRated: isFixed ? 2.5 : 10,
+          recommendedVgsRated: 2.5,
+          recommendedRdsMohm: 30,
+        },
+      }
+    case 'generic':
+      return {
+        domain: 'generic',
+        sourceLabel: activeCase.label,
+        led: { vIn: 3.3, vF: 2.0, iMa: 4 },
+      }
+    default: {
+      const _exhaustive: never = activeCase.domain
+      return _exhaustive
+    }
+  }
+}
+
+export function applyDemoFixToFirmware(
+  caseId: string,
+  files: FirmwareFile[]
+): FirmwareFile[] {
+  return files.map((f) => {
+    if (caseId === 'case_i2c' && f.path.endsWith('main.cpp')) {
+      return {
+        ...f,
+        content: f.content.replace(
+          /#define\s+BME280_ADDR\s+0x77/i,
+          '#define BME280_ADDR    0x76 // [FIXED] aligned with SDO=GND'
+        ),
+        flagged_line: null,
+      }
+    }
+    if (caseId === 'case_pinmap' && f.path.endsWith('led_test.cpp')) {
+      return {
+        ...f,
+        content: f.content.replace(
+          /#define\s+LED_OUT_PIN\s+34\b/,
+          '#define LED_OUT_PIN  18 // [FIXED] bidirectional GPIO'
+        ),
+        flagged_line: null,
+      }
+    }
+    if (caseId === 'case_mosfet' && f.path.endsWith('load_ctrl.cpp')) {
+      return {
+        ...f,
+        content: f.content.replace(
+          /IRF540N\s*\(rated at Vgs=10V\)/,
+          'AO3400A (Logic-Level, Rds(on) @ Vgs=2.5V)'
+        ),
+        flagged_line: null,
+      }
+    }
+    return { ...f, flagged_line: null }
+  })
+}
+
+export function createBlankProjectTemplate(): DemoPresetCase {
+  return {
+    id: 'user_custom',
+    label: '我的自訂除錯專案',
+    short_tag: 'Custom Project',
+    board_label: '自訂專案（冷啟動）',
+    domain: 'i2c',
+    recommended_calculator: 'i2c',
+    symptom: '',
+    firmware_files: [
+      {
+        path: 'src/main.cpp',
+        language: 'cpp',
+        flagged_line: null,
+        content: `// 請貼上你的 ESP32 / Arduino / STM32 程式碼，或點擊上方「匯入整個資料夾」
+#include <Arduino.h>
+
+void setup() {
+  Serial.begin(115200);
+}
+
+void loop() {
+  delay(1000);
+}`,
+      },
+    ],
+    hardware_files: [],
+    manual_measurements: [],
+    waveform_fault: makeI2cWaveform('fault'),
+    waveform_ok: makeI2cWaveform('ok'),
+    probe_pins: [
+      { pin: 'VCC / 3V3 / 5V', desc: '先確認電源軌無短路且電壓符合元件規格' },
+      { pin: 'GND 共地', desc: '確認 MCU 與周邊模組共用參考地線' },
+      { pin: '關鍵通訊腳位', desc: '依協議量測 SDA/SCL、CANH/CANL 或 Gate/Drain' },
+    ],
+    sop_items: [
+      { id: 'u1', text: '貼上或匯入你的韌體程式碼並描述異常現象', detail: '從 Layer 1 冷啟動開始排查' },
+      { id: 'u2', text: '於「硬體與 EDA 檔案」上傳 netlist.json 或嘉立創 BOM CSV', detail: '啟用電路拓撲交叉驗證' },
+      { id: 'u3', text: '於「通用波形與量測」上傳示波器 CSV 或填寫萬用表實測值', detail: '收斂至高證據強度結論' },
+    ],
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Context-Aware Report Builder (adapts cleanly to I2C, CAN, MOSFET, Generic!)
 // ---------------------------------------------------------------------------
 
 export function buildDomainReport(params: {
   domain: ProblemDomain
   layer: 1 | 2 | 3
   firmwareFiles: FirmwareFile[]
+  hardwareFiles?: HardwareFileItem[]
   qaAnswers: Record<string, string>
   waveform: UniversalWaveform | null
 }): DiagnosisReport {
-  const { domain, layer, firmwareFiles, qaAnswers, waveform } = params
+  const { domain, layer, firmwareFiles, hardwareFiles = [], qaAnswers, waveform } = params
   const now = new Date().toLocaleTimeString('zh-HK', { hour12: false })
   const mainFile = firmwareFiles[0]
   const codeText = mainFile?.content || ''
@@ -867,6 +1287,15 @@ export function buildDomainReport(params: {
 
     const addrMismatch = configuredAddr.toLowerCase() !== '0x76'
     const wf = waveform
+    const circuitGraph =
+      layer >= 2
+        ? buildMockCircuitGraph(
+            hardwareFiles,
+            wf && !wf.is_fault ? [] : ['R_PU_SDA', 'R_PU_SCL', 'U2'],
+            wf && !wf.is_fault ? [] : ['SDA', 'SCL'],
+            ['E02']
+          )
+        : null
 
     if (layer === 1) {
       return {
@@ -962,6 +1391,7 @@ export function buildDomainReport(params: {
         current_layer: 2,
         evidence_strength: 'Medium',
         extracted_code_params: extractedParams,
+        circuit_graph: circuitGraph,
         evidence_items: [
           {
             id: 'E01',
@@ -1058,6 +1488,7 @@ export function buildDomainReport(params: {
       current_layer: 3,
       evidence_strength: 'High',
       extracted_code_params: extractedParams,
+      circuit_graph: circuitGraph,
       evidence_items: [
         {
           id: 'E01',
@@ -1123,10 +1554,14 @@ export function buildDomainReport(params: {
       diagnosis_summary: isFaultWf
         ? '【Layer 3 鐵證確認（高證據強度）】四方交叉驗證鎖定雙重根因：① 韌體地址寫錯（0x77 vs 0x76）直接造成第 9 bit NACK；② 47kΩ 上拉過大導致 SDA 上升時間達 1450 ns 違反 I2C 時序規範。'
         : '【驗證通過（高證據強度）】修復後的實測波形顯示 SDA 上升時間 180 ns 且成功收到 0x76 ACK，I2C 通訊恢復正常。',
-      what_if_causal_chain: [
-        { cause: `src/main.cpp 第 ${addrLine} 行設為 ${configuredAddr}`, effect: '第 9 個時鐘週期解碼出 NACK', consequence: 'BME280 無回應，初始化失敗', severity: 'high' },
-        { cause: 'J_PU 位於 47kΩ 並聯 470pF', effect: '實測 SDA Rise Time 達 1450 ns', consequence: '違反 I2C 100 kHz ≤ 1000 ns 規範', severity: 'high' },
-      ],
+      what_if_causal_chain: isFaultWf
+        ? [
+            { cause: `src/main.cpp 第 ${addrLine} 行設為 ${configuredAddr}`, effect: '第 9 個時鐘週期解碼出 NACK', consequence: 'BME280 無回應，初始化失敗', severity: 'high' },
+            { cause: 'J_PU 位於 47kΩ 並聯 470pF', effect: '實測 SDA Rise Time 達 1450 ns', consequence: '違反 I2C 100 kHz ≤ 1000 ns 規範', severity: 'high' },
+          ]
+        : [
+            { cause: '程式碼已修正為 0x76 並切換至 4.7kΩ 上拉', effect: '實測 Rise Time 180 ns 且第 9 位回應 ACK', consequence: 'I2C 通訊與時序均已符合官方規範', severity: 'medium' },
+          ],
       recommended_actions: [
         {
           priority: 1,
@@ -1169,6 +1604,15 @@ export function buildDomainReport(params: {
       { label: '收發器型號', value: 'SN65HVD230', status: 'neutral' }
     )
     const isFaultWf = waveform ? waveform.is_fault : true
+    const canGraph =
+      layer >= 2
+        ? buildMockCircuitGraph(
+            hardwareFiles,
+            isFaultWf ? ['R_TERM'] : [],
+            isFaultWf ? ['CANH', 'CANL'] : [],
+            ['E02']
+          )
+        : null
     return {
       project_id: 'proj_can_zone_c',
       domain: 'can',
@@ -1176,6 +1620,7 @@ export function buildDomainReport(params: {
       current_layer: layer,
       evidence_strength: layer === 3 ? 'High' : layer === 2 ? 'Medium' : 'Low',
       extracted_code_params: extractedParams,
+      circuit_graph: canGraph,
       evidence_items: [
         {
           id: 'E01',
@@ -1263,6 +1708,110 @@ export function buildDomainReport(params: {
         },
       ],
       missing_information: layer < 3 ? ['TP4/TP5 差分波形 CSV'] : [],
+      follow_up_questions: [],
+      warnings,
+      updated_at: now,
+      mode: 'mock',
+    }
+  }
+
+  if (domain === 'generic') {
+    const inputOnlyMatch = codeText.match(/#define\s+\w+\s+(34|35|36|39)\b/)
+    const badGpio = inputOnlyMatch ? inputOnlyMatch[1] : '34'
+    const isFaultPin = Boolean(inputOnlyMatch) || (waveform ? waveform.is_fault : true)
+    const pinGraph =
+      layer >= 2
+        ? buildMockCircuitGraph(
+            hardwareFiles,
+            isFaultPin ? ['U1', 'LED1'] : [],
+            isFaultPin ? ['PIN_SIG'] : [],
+            ['E02']
+          )
+        : null
+    extractedParams.push(
+      { label: '目標控制腳位', value: isFaultPin ? `GPIO${badGpio} (OUTPUT)` : 'GPIO18 (OUTPUT)', status: isFaultPin ? 'fail' : 'ok', file: mainFile?.path, line: 7 },
+      { label: 'ESP32 腳位限制', value: isFaultPin ? 'Input-Only 違例' : '雙向 GPIO 正常', status: isFaultPin ? 'fail' : 'ok' },
+      { label: '網路連接', value: 'PIN_SIG → LED1', status: 'neutral' },
+      { label: 'Datasheet 依據', value: 'ESP32 p.10', status: 'neutral' }
+    )
+    return {
+      project_id: 'proj_pinmap_zone_b',
+      domain: 'generic',
+      recommended_calculator: 'led',
+      current_layer: layer,
+      evidence_strength: layer === 3 ? 'High' : layer === 2 ? 'Medium' : 'Low',
+      extracted_code_params: extractedParams,
+      circuit_graph: pinGraph,
+      evidence_items: [
+        {
+          id: 'E01',
+          category: 'confirmed_fact',
+          source_type: 'code',
+          location: `${mainFile?.path || 'src/led_test.cpp'}:L7`,
+          source_tier: 'project_source',
+          summary: `程式碼將 GPIO${badGpio} 設為 OUTPUT 並呼叫 digitalWrite()，但該腳位屬於 ESP32 Input-Only 群組。`,
+          highlight_target: { type: 'code_line', file: mainFile?.path || 'src/led_test.cpp', line: 7 },
+        },
+        {
+          id: 'E02',
+          category: 'confirmed_fact',
+          source_type: 'circuit',
+          location: 'zone_b_pinmap_netlist.json',
+          source_tier: 'project_source',
+          summary: `硬體網表確認輸出負載接至 U1.GPIO${badGpio}（網路 PIN_SIG → TP3）。`,
+        },
+        {
+          id: 'E03',
+          category: 'confirmed_fact',
+          source_type: 'datasheet',
+          location: 'ESP32-WROOM-32_datasheet.pdf p.10',
+          source_tier: 'official_datasheet',
+          summary: 'ESP32 官方規格：GPIO34、GPIO35、GPIO36、GPIO39 僅支援輸入，無輸出驅動電路與內部上／下拉。',
+        },
+      ],
+      deterministic_findings: [
+        {
+          rule: 'esp32_input_only_gpio_check',
+          label: 'ESP32 GPIO 輸出能力與腳位硬體限制檢查',
+          status: isFaultPin ? 'FAIL' : 'PASS',
+          configured: isFaultPin ? `GPIO${badGpio} (OUTPUT)` : 'GPIO18 (OUTPUT)',
+          expected: '具輸出能力之 GPIO（如 GPIO18 / 19 / 23）',
+          detail: isFaultPin
+            ? `GPIO${badGpio} 在 ESP32 硬體架構上為 Input-Only，編譯不會報錯但永遠無法輸出電平。`
+            : '腳位具備完整推挽輸出能力。',
+          evidence_ids: ['E01', 'E02', 'E03'],
+        },
+      ],
+      diagnosis_summary: isFaultPin
+        ? `【跨文件腳位衝突】程式碼與 Netlist 皆將 LED 負載指派至 ESP32 的 Input-Only 腳位（GPIO${badGpio}），編譯期不會報錯，但晶片內部沒有輸出驅動級，導致 TP3 恆為低電平。`
+        : '【驗證通過】已改接至雙向 GPIO18，輸出電平於 0V / 3.3V 正常翻轉。',
+      what_if_causal_chain: [
+        {
+          cause: `將輸出負載指派到 ESP32 Input-Only 腳位 GPIO${badGpio}`,
+          effect: '晶片內部無輸出級 MOS 驅動器，digitalWrite/PWM 無效',
+          consequence: '編譯燒錄正常但 LED 永遠不亮、TP3 無波形變化',
+          severity: 'high',
+        },
+      ],
+      recommended_actions: [
+        {
+          priority: 1,
+          domain: 'software',
+          action: `將 ${mainFile?.path || 'src/led_test.cpp'} 與板載跳帽 J_PIN 由 GPIO${badGpio} 改接至 GPIO18 並重新燒錄`,
+          rationale: 'GPIO18 具備完整推挽輸出能力，可正常驅動 LED 與 PWM 負載。',
+          evidence_ids: ['E01', 'E03'],
+          target_label: `${mainFile?.path || 'src/led_test.cpp'}:L7`,
+          highlight_target: { type: 'code_line', file: mainFile?.path || 'src/led_test.cpp', line: 7 },
+        },
+        {
+          priority: 2,
+          domain: 'measurement',
+          action: '於 TP3 (PIN_SIG) 量測輸出電平確認於 0V / 3.3V 正常翻轉',
+          rationale: '驗證換腳後硬體輸出已恢復正常。',
+          evidence_ids: ['E02', 'E03'],
+        },
+      ],
+      missing_information: [],
       follow_up_questions: [],
       warnings,
       updated_at: now,

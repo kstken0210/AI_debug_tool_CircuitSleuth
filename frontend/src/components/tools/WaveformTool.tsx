@@ -7,7 +7,7 @@ import { ENABLE_SAMPLE_PRESETS } from '../../config/features'
 interface WaveformToolProps {
   waveform: UniversalWaveform | null
   manualMeasurements: ManualMeasurement[]
-  onUploadCsv: (name: string, content: string) => void
+  onUploadCsv: (name: string, content: string, rawFile?: File) => void
   onLoadPresetWaveform: (kind: 'fault' | 'ok') => void
   onAddManualMeasurement: (item: Omit<ManualMeasurement, 'id'>) => void
   onRemoveManualMeasurement: (id: string) => void
@@ -31,7 +31,7 @@ export const WaveformTool: React.FC<WaveformToolProps> = ({
     const file = e.target.files?.[0]
     if (!file) return
     const reader = new FileReader()
-    reader.onload = () => onUploadCsv(file.name, String(reader.result || ''))
+    reader.onload = () => onUploadCsv(file.name, String(reader.result || ''), file)
     reader.readAsText(file)
     e.target.value = ''
   }

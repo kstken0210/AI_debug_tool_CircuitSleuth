@@ -16,6 +16,39 @@ export type SourceType =
 
 export type ProblemDomain = 'i2c' | 'can' | 'mosfet' | 'generic'
 
+export type OnboardPullupStatus = 'yes' | 'no' | 'unknown'
+
+export interface BackendHealthStatus {
+  reachable: boolean
+  api_base: string
+  service?: string
+  llm_provider?: string
+  llm_model?: string
+  llm_live?: boolean
+  api_key_configured?: boolean
+  checked_at: string
+}
+
+export interface PipelineDebugTrace {
+  project_id: string
+  execution_mode: string
+  provider: string
+  model: string
+  validator_passed: boolean
+  validator_notes: string[]
+  outbound_deidentified_input?: Record<string, unknown>
+  rag_hits: Array<{
+    doc?: string
+    title?: string
+    page?: number | string
+    source_tier?: string
+    excerpt?: string
+    content?: string
+    score?: number
+  }>
+  assembled_prompt?: string
+}
+
 export type HighlightTarget =
   | { type: 'code_line'; file?: string; line: number }
   | { type: 'hardware_file'; file: string }
@@ -81,6 +114,74 @@ export interface ExtractedCodeParam {
   line?: number
 }
 
+export type CircuitGraphStatus = 'ok' | 'warn' | 'fail' | 'neutral'
+
+export interface CircuitGraphNode {
+  id: string
+  ref: string
+  label: string
+  part: string
+  category: string
+  status: CircuitGraphStatus
+  hotspot_id?: string | null
+}
+
+export interface CircuitGraphNet {
+  id: string
+  name: string
+  status: CircuitGraphStatus
+  hotspot_id?: string | null
+}
+
+export interface CircuitGraphEdge {
+  id: string
+  node_id: string
+  pin: string
+  net_id: string
+  status: CircuitGraphStatus
+}
+
+export interface CircuitGraph {
+  completeness: 'complete' | 'partial' | 'truncated'
+  source: 'netlist_json'
+  nodes: CircuitGraphNode[]
+  nets: CircuitGraphNet[]
+  edges: CircuitGraphEdge[]
+  fault_node_ids: string[]
+  fault_net_ids: string[]
+  evidence_ids: string[]
+}
+
+export interface CalculatorContextSeed {
+  domain: ProblemDomain
+  sourceLabel: string
+  i2c?: {
+    rpKohm: number
+    cbPf: number
+    vcc: number
+    recommendedRpKohm: number
+    recommendedCbPf: number
+  }
+  can?: {
+    count: number
+    rEach: number
+    recommendedCount: number
+  }
+  mosfet?: {
+    idA: number
+    rdsMohm: number
+    vgsDrive: number
+    vgsRated: number
+    recommendedVgsRated: number
+    recommendedRdsMohm: number
+  }
+  led?: {
+    vIn: number
+    vF: number
+    iMa: number
+  }
+}
+
 export interface DiagnosisReport {
   project_id: string
   domain: ProblemDomain
@@ -90,6 +191,7 @@ export interface DiagnosisReport {
   evidence_items: EvidenceItem[]
   deterministic_findings: DeterministicFinding[]
   extracted_code_params: ExtractedCodeParam[]
+  circuit_graph?: CircuitGraph | null
   diagnosis_summary: string
   what_if_causal_chain: WhatIfCausalItem[]
   recommended_actions: RecommendedAction[]
@@ -172,10 +274,11 @@ export interface HardwareFileItem {
   name: string
   kind: HardwareFileKind
   size_label: string
-  parse_status: 'parsed' | 'indexed' | 'archived'
+  parse_status: 'parsed' | 'indexed' | 'archived' | 'unsupported' | 'unparsed'
   trust_tier: 'official_datasheet' | 'project_eda' | 'user_upload'
   summary: string
   raw_content?: string
+  raw_file?: File
 }
 
 export interface ManualMeasurement {
