@@ -230,6 +230,26 @@ def _apply_fault_statuses(
             if _infer_category(comp, r) in ("mosfet", "nmos", "transistor") or "irf540" in str(comp.get("part", "")).lower():
                 node_status[r] = _upgrade_status(node_status[r], "fail")
 
+    # Targeted EE beginner rule coloring: exact faulted refs & exact raw net identities ONLY; NEVER color neutral power rails
+    _neutral_rails = frozenset({"3V3", "3.3V", "VDD", "VCC", "VDDIO", "GND", "VSS", "AGND", "DGND"})
+    b_fault_refs = {str(x).upper() for x in (circuit_info.get("beginner_fault_refs") or [])}
+    b_fault_nets = {str(x) for x in (circuit_info.get("beginner_fault_nets") or [])}
+    b_warn_refs = {str(x).upper() for x in (circuit_info.get("beginner_warn_refs") or [])}
+    b_warn_nets = {str(x) for x in (circuit_info.get("beginner_warn_nets") or [])}
+    for r in all_refs_sorted:
+        ru = r.upper()
+        if ru in b_fault_refs:
+            node_status[r] = _upgrade_status(node_status[r], "fail")
+        elif ru in b_warn_refs:
+            node_status[r] = _upgrade_status(node_status[r], "warn")
+    for n in all_nets_sorted:
+        if n.upper() in _neutral_rails:
+            continue
+        if n in b_fault_nets:
+            net_status[n] = _upgrade_status(net_status[n], "fail")
+        elif n in b_warn_nets:
+            net_status[n] = _upgrade_status(net_status[n], "warn")
+
     return node_status, net_status
 
 

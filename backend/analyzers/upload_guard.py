@@ -12,9 +12,17 @@ from pathlib import Path
 import re
 from typing import Any, Literal
 
+from analyzers.jlc_bom import looks_like_bom_csv
 from context.schemas import FollowUpQuestion, HardwareFilePayload, HardwareParseStatus, UniversalWaveform
 
+_JLC_RAW_EXTS: frozenset[str] = frozenset({".epro", ".epro2", ".esch", ".epcb", ".eprj"})
+
 UNSUPPORTED_FORMAT_EXTS: dict[str, str] = {
+    ".epro": "嘉立創 EDA 專業版專案檔 .epro（尚未支援直接解析專案封裝，請於嘉立創 EDA 匯出 Netlist／BOM CSV 或結構化 netlist.json）",
+    ".epro2": "嘉立創 EDA 專業版專案檔 .epro2（尚未支援直接解析專案封裝，請於嘉立創 EDA 匯出 Netlist／BOM CSV 或結構化 netlist.json）",
+    ".esch": "嘉立創 EDA 原理圖原始檔 .esch（尚未支援直接解析，請於嘉立創 EDA 匯出 Netlist／BOM CSV 或結構化 netlist.json）",
+    ".epcb": "嘉立創 EDA PCB 原始檔 .epcb（尚未支援直接解析，請於嘉立創 EDA 匯出 Netlist／BOM CSV 或結構化 netlist.json）",
+    ".eprj": "嘉立創 EDA 工程檔 .eprj（尚未支援直接解析，請於嘉立創 EDA 匯出 Netlist／BOM CSV 或結構化 netlist.json）",
     ".vcd": "VCD 邏輯分析儀檔（規劃於 Phase 2 支援，Round 1 僅接受 3 欄類比示波器 CSV）",
     ".kicad_sch": "KiCad 原理圖原始檔 .kicad_sch（規劃於 Phase 2 支援，Round 1 請上傳結構化 netlist.json）",
     ".kicad_pcb": "KiCad PCB 版圖檔 .kicad_pcb（規劃於 Phase 2 支援，Round 1 請上傳結構化 netlist.json）",
@@ -101,18 +109,28 @@ def validate_raw_multipart_upload(
     *,
     filename: str,
     content_type: str,
-    field_kind: Literal["waveform", "hardware"],
+    field_kind: Literal["waveform", "hardware", "bom"],
 ) -> str:
-    """Inspect raw bytes BEFORE text decoding; forbid UTF-8 errors='replace' lossy decode."""
-    safe_name = (filename or ("waveform.csv" if field_kind == "waveform" else "netlist.json")).strip()
+    """Inspect raw bytes BEFORE text decoding; forbid UTF-8 errors='replace' lossy decode.
+
+    Checks known EasyEDA/unsupported extensions BEFORE generic ZIP magic bytes or text markers.
+    """
+    default_name = "waveform.csv" if field_kind == "waveform" else ("bom.csv" if field_kind == "bom" else "netlist.json")
+    safe_name = (filename or default_name).strip()
     ext = _ext_of(safe_name)
     mime = (content_type or "").strip().lower()
-    supported = ["3 欄類比示波器 CSV (.csv)"] if field_kind == "waveform" else ["結構化網表 JSON (netlist.json)"]
-    follow_up = (
-        "請改上傳標準 3 欄類比示波器波形 CSV（時間, SDA, SCL，UTF-8 純文字）。"
-        if field_kind == "waveform"
-        else "請改上傳結構化 netlist.json（UTF-8 JSON），或直接於問答欄補充上拉電阻與 SDO 接法。"
-    )
+    if field_kind == "waveform":
+        supported = ["3 欄類比示波器 CSV (.csv)"]
+        follow_up = "請改上傳標準 3 欄類比示波器波形 CSV（時間, SDA, SCL，UTF-8 純文字）。"
+    elif field_kind == "bom":
+        supported = ["嘉立創／EasyEDA BOM CSV (.csv)"]
+        follow_up = "請於嘉立創 EDA 匯出標準 UTF-8 格式 BOM CSV（含 Designator 與 Comment／Value 欄位）。"
+    else:
+        supported = ["結構化網表 JSON (netlist.json)", "嘉立創／EasyEDA BOM CSV (.csv)"]
+        follow_up = "請改上傳結構化 netlist.json 或嘉立創 BOM CSV，或直接於問答欄補充上拉電阻與 SDO 接法。"
+
+    if ext in _JLC_RAW_EXTS:
+        follow_up = "請於嘉立創 EDA 匯出 Netlist／BOM CSV 或結構化 netlist.json 後再上傳。"
 
     if ext in UNSUPPORTED_FORMAT_EXTS:
         raise UploadRejectedError(
@@ -288,30 +306,70 @@ def classify_json_hardware_file(hf: HardwareFilePayload) -> dict[str, Any]:
     ext = _ext_of(name)
     content = hf.content
 
+    # Check known JLC/EasyEDA raw extensions FIRST (even if client text decoding introduced NUL/U+FFFD!)
+    if ext in _JLC_RAW_EXTS:
+        detail = UNSUPPORTED_FORMAT_EXTS[ext]
+        return {
+            "name": name,
+            "kind": hf.kind,
+            "parse_status": "unsupported",
+            "allow_parse": False,
+            "allow_bom_parse": False,
+            "warning": f"檔案 {name}（{detail}）已誠實標記為 unsupported，未進行解析或索引，亦不作為電氣判定依據。",
+            "follow_up": FollowUpQuestion(
+                id="q_upload_hw_format",
+                question=f"尚未支援直接解析嘉立創 EDA 原始檔 {name}，請於嘉立創 EDA 匯出 Netlist／BOM CSV 或結構化 netlist.json 後再上傳。",
+                why_needed="防止未支援的原始 EDA 封裝檔被誤判為已解析或已索引。",
+                suggested_options=["於嘉立創 EDA 匯出 BOM CSV 上傳", "上傳結構化 netlist.json", "改於問答區填寫 SDO 與上拉電阻值"],
+                target_layer=2,
+            ),
+        }
+
     if content is not None and ("\x00" in content or "\ufffd" in content):
         return {
             "name": name,
             "kind": hf.kind,
             "parse_status": "unparsed",
             "allow_parse": False,
+            "allow_bom_parse": False,
             "warning": f"硬體檔 {name} 含 NUL 或 U+FFFD（疑似前端有損解碼），已標記為 unparsed 且未納入電路分析。",
             "follow_up": FollowUpQuestion(
                 id="q_upload_hw_format",
-                question=f"檔案 {name} 無法安全解析，請改以 multipart 上傳有效 UTF-8 結構化 netlist.json 或直接回覆硬體接線。",
+                question=f"檔案 {name} 無法安全解析，請改以 multipart 上傳有效 UTF-8 結構化 netlist.json 或 BOM CSV，或直接回覆硬體接線。",
                 why_needed="避免有損文字解碼產生錯誤的網表或電氣結論（物理判定將維持 PENDING）。",
-                suggested_options=["改傳 netlist.json", "直接回覆 SDO 與上拉電阻阻值"],
+                suggested_options=["改傳 netlist.json", "改以 multipart 上傳 BOM CSV", "直接回覆 SDO 與上拉電阻阻值"],
                 target_layer=2,
             ),
         }
 
-    marker = _detect_text_marker(content) if content else None
-    if ext in UNSUPPORTED_FORMAT_EXTS or hf.kind == "datasheet" or marker is not None:
-        detail = marker or UNSUPPORTED_FORMAT_EXTS.get(ext) or "PDF／非結構化規格書於 Round 1 尚未支援自動解析"
+    # Check other known unsupported extensions BEFORE text markers
+    if ext in UNSUPPORTED_FORMAT_EXTS:
+        detail = UNSUPPORTED_FORMAT_EXTS[ext]
         return {
             "name": name,
             "kind": hf.kind,
             "parse_status": "unsupported",
             "allow_parse": False,
+            "allow_bom_parse": False,
+            "warning": f"檔案 {name}（{detail}）已誠實標記為 unsupported，未進行解析或索引，亦不作為電氣判定依據。",
+            "follow_up": FollowUpQuestion(
+                id="q_upload_hw_format",
+                question=f"Round 1 尚未自動解析 {name}，請上傳結構化 netlist.json 或於問答區確認硬體 SDO／上拉電阻配置。",
+                why_needed="防止未支援的原始 EDA／PDF／VCD 檔案被誤判為已解析或已索引。",
+                suggested_options=["上傳結構化 netlist.json", "改於問答區填寫 SDO=GND 與上拉電阻值"],
+                target_layer=2,
+            ),
+        }
+
+    marker = _detect_text_marker(content) if content else None
+    if hf.kind == "datasheet" or marker is not None:
+        detail = marker or "PDF／非結構化規格書於 Round 1 尚未支援自動解析"
+        return {
+            "name": name,
+            "kind": hf.kind,
+            "parse_status": "unsupported",
+            "allow_parse": False,
+            "allow_bom_parse": False,
             "warning": f"檔案 {name}（{detail}）已誠實標記為 unsupported，未進行解析或索引，亦不作為電氣判定依據。",
             "follow_up": FollowUpQuestion(
                 id="q_upload_hw_format",
@@ -322,6 +380,29 @@ def classify_json_hardware_file(hf: HardwareFilePayload) -> dict[str, Any]:
             ),
         }
 
+    # Dedicated BOM CSV intake branch (NEVER enters JSON netlist decode and preserves valid CSV text)
+    is_bom_candidate = hf.kind == "bom" or (ext == ".csv" and bool(content) and looks_like_bom_csv(content or ""))
+    if is_bom_candidate:
+        if content and content.strip():
+            return {
+                "name": name,
+                "kind": "bom",
+                "parse_status": "parsed",
+                "allow_parse": False,
+                "allow_bom_parse": True,
+                "warning": None,
+                "follow_up": None,
+            }
+        return {
+            "name": name,
+            "kind": "bom",
+            "parse_status": "unparsed",
+            "allow_parse": False,
+            "allow_bom_parse": False,
+            "warning": f"BOM 檔案 {name} 缺少 CSV 內容，已標記為 unparsed。",
+            "follow_up": None,
+        }
+
     is_json_netlist = hf.kind == "netlist" or ext == ".json"
     if is_json_netlist and content and content.strip():
         return {
@@ -329,6 +410,7 @@ def classify_json_hardware_file(hf: HardwareFilePayload) -> dict[str, Any]:
             "kind": hf.kind,
             "parse_status": "parsed",
             "allow_parse": True,
+            "allow_bom_parse": False,
             "warning": None,
             "follow_up": None,
         }
@@ -340,6 +422,7 @@ def classify_json_hardware_file(hf: HardwareFilePayload) -> dict[str, Any]:
         "kind": hf.kind,
         "parse_status": status,
         "allow_parse": False,
+        "allow_bom_parse": False,
         "warning": None,
         "follow_up": None,
     }

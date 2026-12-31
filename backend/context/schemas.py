@@ -17,6 +17,7 @@ _HOTSPOT_ID_PATTERN = r"\A[A-Za-z0-9._-]{1,64}\z"
 EvidenceCategory = Literal["confirmed_fact", "derived_result", "hypothesis", "unknown"]
 EvidenceStrength = Literal["High", "Medium", "Low"]
 HardwareParseStatus = Literal["parsed", "indexed", "archived", "unsupported", "unparsed"]
+HardwareProvenance = Literal["multipart_upload", "json_hardware_file"]
 CircuitGraphStatus = Literal["ok", "warn", "fail", "neutral"]
 SourceType = Literal[
     "code",
@@ -281,8 +282,9 @@ class HardwareFilePayload(BaseModel):
 
     name: str = Field(min_length=1, max_length=240)
     kind: str = Field(default="netlist", max_length=40)
-    content: str | None = Field(default=None, max_length=300_000)
+    content: str | None = Field(default=None, max_length=2_000_000)
     parse_status: HardwareParseStatus | None = None
+    provenance: HardwareProvenance | None = None
 
 
 class ManualMeasurementInput(BaseModel):

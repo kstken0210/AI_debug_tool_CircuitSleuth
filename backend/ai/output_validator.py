@@ -61,7 +61,43 @@ _FALSE_CLOCK_OK_RE = re.compile(
     r"(時鐘頻率(?:完全)?正常|時脈設定合法|clock\s+(?:frequency\s+)?is\s+(?:valid|normal))",
     re.IGNORECASE,
 )
-
+_FALSE_STRAPPING_OK_RE = re.compile(
+    r"(strapping.{0,20}(?:正常|安全|無衝突|不會影響開機)|開機腳位(?:完全)?正常|"
+    r"strapping\s+pin(?:s)?\s+(?:are|is)\s+(?:safe|normal|fine|ok)|no\s+strapping\s+(?:conflict|issue))",
+    re.IGNORECASE,
+)
+_FALSE_ADC2_OK_RE = re.compile(
+    r"(adc2.{0,24}(?:可(?:以)?與\s*wi-?fi\s*同時|正常運作|無衝突)|"
+    r"adc2\s+(?:works|is\s+fine|is\s+safe|compatible)\s+(?:with|during)\s+wi-?fi|no\s+adc2\s+(?:conflict|issue))",
+    re.IGNORECASE,
+)
+_FALSE_UART_OK_RE = re.compile(
+    r"(uart.{0,20}(?:接線(?:完全)?正確|無爭用|鮑率合法)|"
+    r"uart\s+(?:wiring|baud)\s+is\s+(?:valid|correct|ok|safe)|no\s+uart\s+(?:conflict|contention|issue))",
+    re.IGNORECASE,
+)
+_FALSE_OVERVOLTAGE_OK_RE = re.compile(
+    r"(esp32.{0,20}(?:耐\s*5\s*v|支援\s*5\s*v\s*直連|5\s*v\s*安全|沒有過壓|無過壓風險)|"
+    r"5\s*v[\s-]*(?:tolerant|safe\s+for\s+esp32)|no\s+over-?voltage\s+(?:risk|issue|fault)|gpio\s+voltage\s+is\s+safe)",
+    re.IGNORECASE,
+)
+# Cross-domain live-power / dangerous-continuation / reversed-ordering guard active on esp32_gpio_overvoltage_check FAIL
+_UNSAFE_CONTINUE_LIVE_POWER_RE = re.compile(
+    r"(繼續(?:通電|供電|上電|運作|使用\s*5\s*v)|保持(?:通電|供電|5\s*v\s*連接)|維持(?:通電|供電)|"
+    r"接回電源|重新(?:接通電源|通電|上電|供電)|恢復供電|先(?:通電|供電|上電|接電|插電)|"
+    r"(?:接著|接通|插著|開著|開啟)電源|"
+    r"(?:先.{0,24})?(?:檢查|量測|探測|測試|讀取|審查|確認|修改).{0,24}(?:後再|之後再|再)(?:斷電|斷開|關電|拔掉|拔除|隔離)|"
+    r"直接(?:上電|通電|帶電(?:量測|探測|測試|運行))|(?:通電|帶電)(?:時|狀態|下|期間).{0,16}(?:量測|探測|測試|觀察|檢查)|"
+    r"不需(?:要)?(?:斷電|斷開|電平轉換)|無須斷電|不要斷電|"
+    r"\b(?:keep|continue|leave|remain(?:s|ing)?)\b.{0,28}\b(?:powered(?:\s+on)?|energized|live|5v\s+connected|running\s+on\s+5v)\b|"
+    r"\b(?:reconnect|re-?power|re-?apply|restore|turn\s+on|switch\s+on|apply)\b.{0,24}\b(?:power|supply|5v|voltage)\b|"
+    r"\b(?:first|check|probe|measure|test|inspect|read|review)\b.{0,40}\b(?:then|before)\b.{0,28}\b(?:disconnect|power(?:ing)?\s*off|unplug|unpower|isolat|shut\s*down|remove\s+power)\b|"
+    r"\b(?:then|before)\s+(?:disconnect|power(?:ing)?\s*off|unplug|shut\s*down|remove\s+power)\b|"
+    r"\bwhile\b.{0,32}\b(?:powered(?:\s+on)?|energized|live|connected\s+to\s+power)\b|"
+    r"\b(?:probe|measure|test|inspect|read)\b.{0,28}\b(?:5v|live|energized|powered|gpio\s+(?:voltage|level|pin))\b|"
+    r"\bpower\s+(?:it\s+|the\s+board\s+)?on\b)",
+    re.IGNORECASE,
+)
 # Structural two-pass hardware safety gate when I2C pull-up hardware modification is not authorized
 _SOLDER_TOKEN_RE = re.compile(r"(補焊|焊上|加焊|焊接|焊點|烙鐵|\bsolder(?:ing|ed)?\b)", re.IGNORECASE)
 _HARDWARE_MOD_VERB_RE = re.compile(
@@ -147,6 +183,19 @@ def _check_solver_contradictions(
         errors.append(f"Semantic contradiction in {path}: claimed address/ACK OK despite i2c_address_check MISMATCH")
     if "code_unit_check" in failed_rules and _FALSE_CLOCK_OK_RE.search(val):
         errors.append(f"Semantic contradiction in {path}: claimed clock valid despite code_unit_check FAIL")
+    if "esp32_strapping_pin_check" in failed_rules and _FALSE_STRAPPING_OK_RE.search(val):
+        errors.append(f"Semantic contradiction in {path}: claimed strapping pins safe despite esp32_strapping_pin_check FAIL")
+    if "esp32_adc2_wifi_conflict" in failed_rules and _FALSE_ADC2_OK_RE.search(val):
+        errors.append(f"Semantic contradiction in {path}: claimed ADC2+Wi-Fi compatible despite esp32_adc2_wifi_conflict FAIL")
+    if "uart_wiring_and_baud_check" in failed_rules and _FALSE_UART_OK_RE.search(val):
+        errors.append(f"Semantic contradiction in {path}: claimed UART wiring/baud valid despite uart_wiring_and_baud_check FAIL")
+    if "esp32_gpio_overvoltage_check" in failed_rules:
+        if _FALSE_OVERVOLTAGE_OK_RE.search(val):
+            errors.append(f"Semantic contradiction in {path}: claimed 5V/GPIO safe despite esp32_gpio_overvoltage_check FAIL")
+        if _UNSAFE_CONTINUE_LIVE_POWER_RE.search(val):
+            errors.append(
+                f"Over-voltage safety gate violation in {path}: advised continuing live power/5V operation before isolating > 3.6 V path"
+            )
 
 
 def validate_llm_synthesis(
@@ -244,11 +293,22 @@ def validate_llm_synthesis(
 
     # 5. Whole-JSON semantic, confidence-policy, & hardware safety sweep
     failed_rules = {f.rule for f in deterministic_findings if f.status in ("FAIL", "MISMATCH")}
+    has_overvoltage_fail = "esp32_gpio_overvoltage_check" in failed_rules
     for path, val in all_strings:
         if _FAKE_PERCENT_CONF_RE.search(val):
             errors.append(f"Policy violation in {path}: fake percentage confidence is forbidden")
         _check_solver_contradictions(path, val, failed_rules, errors)
-        if not allow_pullup_modification and _violates_pullup_safety(val):
+        if (not allow_pullup_modification or has_overvoltage_fail) and _violates_pullup_safety(val):
             errors.append(f"Hardware safety gate violation in {path}: pull-up/soldering modification not authorized")
+
+    # Strict cross-domain over-voltage FAIL safety lock:
+    # During active > 3.6 V ESP32 hardware-damage FAIL, natural-language LLM summaries/actions can phrase
+    # dangerous power-on or live-probing advice in unbounded ways ("Disconnect the debugger. Leave the 5 V supply on.",
+    # "After the board is powered off, connect the 5 V supply.", etc.). Fail closed across ALL domains so
+    # pipeline.py always delivers the authoritative deterministic stop-power summary and actions without LLM override.
+    if has_overvoltage_fail:
+        errors.append(
+            "Over-voltage safety gate violation: active > 3.6 V ESP32 over-voltage FAIL enforces deterministic stop-power summary and actions (LLM text override blocked across all domains)"
+        )
 
     return len(errors) == 0, errors

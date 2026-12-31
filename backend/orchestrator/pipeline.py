@@ -12,7 +12,12 @@ import time
 from typing import Any
 
 from ai.llm_client import synthesize_with_llm_or_fallback
-from analyzers.circuit_analyzer import analyze_circuit, extract_parsed_netlist, normalize_hardware_files
+from analyzers.circuit_analyzer import (
+    analyze_circuit,
+    extract_parsed_netlist,
+    has_layer2_evidence,
+    normalize_hardware_files,
+)
 from analyzers.code_analyzer import ESP32_INPUT_ONLY_GPIOS, analyze_firmware
 from analyzers.measurement_analyzer import analyze_waveform_metrics
 from analyzers.redactor import redact_sensitive_text
@@ -33,7 +38,13 @@ from engineering.domain_solvers import (
     solve_mosfet_zone_d,
     solve_pinmap_zone_b,
 )
+from engineering.ee_beginner_rules import (
+    append_ee_beginner_findings,
+    detect_classic_esp32_target,
+    evaluate_esp32_overvoltage_paths,
+)
 from engineering.i2c_solver import can_authorize_pullup_modification, solve_i2c_zone_a
+from engineering.ledger import EvidenceLedger
 from knowledge.retriever import retrieve_datasheet_chunks
 
 HKT = timezone(timedelta(hours=8))
@@ -58,8 +69,9 @@ def run_project_analysis(project: dict[str, Any]) -> tuple[DiagnosisReport, dict
     wf_raw = project.get("waveform")
     waveform = UniversalWaveform.model_validate(wf_raw) if isinstance(wf_raw, dict) else None
 
-    # Step A: Deterministic Analyzers (Code + single-parse Circuit + domain-aligned Waveform)
-    code_info = analyze_firmware(fw_files, symptom=symptom)
+    # Step A: Deterministic Analyzers (Code + single-parse Circuit + pre-solver over-voltage check + domain-aligned Waveform)
+    board_type = str(project.get("board_type", ""))
+    code_info = analyze_firmware(fw_files, symptom=symptom, board_type=board_type)
     parsed_nl_tuple = extract_parsed_netlist(hw_files, netlist_json)
     circuit_info = analyze_circuit(
         hardware_files=hw_files,
@@ -67,6 +79,17 @@ def run_project_analysis(project: dict[str, Any]) -> tuple[DiagnosisReport, dict
         qa_answers=qa_answers,
         parsed_netlist=parsed_nl_tuple,
     )
+    # Pre-check classic ESP32 path-bound >3.6V exposure BEFORE Zone A runs can_authorize_pullup_modification!
+    is_classic_esp32 = detect_classic_esp32_target(
+        code_info=code_info,
+        netlist_obj=parsed_nl_tuple[0],
+        board_type=board_type,
+    )
+    overvoltage_eval = evaluate_esp32_overvoltage_paths(
+        netlist_obj=parsed_nl_tuple[0],
+        is_classic_esp32=is_classic_esp32,
+    )
+    circuit_info["has_esp32_gpio_overvoltage"] = bool(overvoltage_eval["has_overvoltage_fail"])
     waveform_info = analyze_waveform_metrics(
         waveform,
         vdd_v=float(circuit_info.get("vcc_v") or 3.3),
@@ -90,11 +113,22 @@ def run_project_analysis(project: dict[str, Any]) -> tuple[DiagnosisReport, dict
     if waveform_info.get("has_waveform") and waveform is not None and waveform.domain != "generic":
         domain = waveform.domain
 
+    # Single-source-of-truth Layer 2 predicate shared identically with /evidence across ALL domains
+    has_l2_shared = has_layer2_evidence(
+        hardware_files=hw_files,
+        netlist_json=netlist_json,
+        qa_answers=qa_answers,
+        manual_measurements=manual_meas,
+    )
+
     if has_pinmap_fault:
         solved = solve_pinmap_zone_b(
             code_info=code_info,
             circuit_info=circuit_info,
             waveform_info=waveform_info,
+            has_layer2=has_l2_shared,
+            qa_answers=qa_answers,
+            manual_measurements=manual_meas,
         )
     elif domain == "i2c":
         solved = solve_i2c_zone_a(
@@ -104,28 +138,57 @@ def run_project_analysis(project: dict[str, Any]) -> tuple[DiagnosisReport, dict
             manual_measurements=manual_meas,
             qa_answers=qa_answers,
             onboard_pullup_confirmed=onboard_pullup,
+            has_layer2=has_l2_shared,
         )
     elif domain == "can":
         solved = solve_can_zone_c(
             code_info=code_info,
             circuit_info=circuit_info,
             waveform_info=waveform_info,
+            has_layer2=has_l2_shared,
+            qa_answers=qa_answers,
+            manual_measurements=manual_meas,
         )
     elif domain == "mosfet":
         solved = solve_mosfet_zone_d(
             code_info=code_info,
             circuit_info=circuit_info,
             waveform_info=waveform_info,
+            has_layer2=has_l2_shared,
+            qa_answers=qa_answers,
+            manual_measurements=manual_meas,
         )
     else:
         solved = solve_generic_case(
             code_info=code_info,
             circuit_info=circuit_info,
             waveform_info=waveform_info,
+            has_layer2=has_l2_shared,
+            qa_answers=qa_answers,
+            manual_measurements=manual_meas,
         )
 
-    evidence_items = solved["evidence_items"]
-    findings = solved["deterministic_findings"]
+    shared_ledger: EvidenceLedger = solved.get("ledger") or EvidenceLedger()
+    if "ledger" not in solved:
+        shared_ledger.items = list(solved["evidence_items"])
+    evidence_items = shared_ledger.items
+    findings = list(solved["deterministic_findings"])
+
+    # Additive EE beginner detectors share the EXACT SAME EvidenceLedger without disturbing Zone A/B/C/D routing or Layer!
+    beginner_res = append_ee_beginner_findings(
+        ledger=shared_ledger,
+        code_info=code_info,
+        circuit_info=circuit_info,
+        netlist_obj=parsed_nl_tuple[0],
+        overvoltage_eval=overvoltage_eval,
+        is_classic_esp32=is_classic_esp32,
+    )
+    if beginner_res["findings"]:
+        findings.extend(beginner_res["findings"])
+    circuit_info["beginner_fault_refs"] = sorted(beginner_res["fault_refs"])
+    circuit_info["beginner_fault_nets"] = sorted(beginner_res["fault_nets"])
+    circuit_info["beginner_warn_refs"] = sorted(beginner_res["warn_refs"])
+    circuit_info["beginner_warn_nets"] = sorted(beginner_res["warn_nets"])
 
     # Optional circuit_graph must never break core diagnosis with HTTP 500; omit cleanly with traceable debug error
     circuit_graph = None
@@ -171,13 +234,15 @@ def run_project_analysis(project: dict[str, Any]) -> tuple[DiagnosisReport, dict
         allow_pullup_modification=allow_pullup_mod,
     )
 
-    # Step B: Official Datasheet RAG Retrieval
+    # Step B: Official Datasheet RAG Retrieval (deterministic pinning for triggered beginner rules + domain scoring)
+    triggered_rules = [f.rule for f in findings if f.status in ("FAIL", "WARN", "MISMATCH")]
     rag_query = " ".join(
         filter(
             None,
             [
                 solved["domain"],
                 " ".join(outbound_ctx["symptom_tags"]),
+                " ".join(triggered_rules),
                 str(code_info.get("mosfet_part") or ""),
                 str(circuit_info.get("mosfet_part") or ""),
                 "bme280 um10204" if solved["domain"] == "i2c" else "",
@@ -185,30 +250,66 @@ def run_project_analysis(project: dict[str, Any]) -> tuple[DiagnosisReport, dict
             ],
         )
     )
-    rag_chunks = retrieve_datasheet_chunks(domain=solved["domain"], query_text=rag_query, top_k=4)
+    rag_chunks = retrieve_datasheet_chunks(
+        domain=solved["domain"],
+        query_text=rag_query,
+        top_k=4,
+        triggered_rules=triggered_rules,
+    )
 
-    # Step C & D: Prompt Assembly + Optional Live API LLM (within shared request deadline) + Output Validator
+    # Step C & D: Prompt Assembly + Optional Live API LLM (validator strictly uses EXACT outbound valid_evidence_ids!)
+    outbound_valid_ids = set(outbound_ctx["valid_evidence_ids"])
     llm_res = synthesize_with_llm_or_fallback(
         outbound_context=outbound_ctx,
         rag_chunks=rag_chunks,
         deterministic_findings=findings,
-        valid_evidence_ids={ev.id for ev in evidence_items},
+        valid_evidence_ids=outbound_valid_ids,
         current_layer=solved["current_layer"],
         allow_pullup_modification=allow_pullup_mod,
         deadline_monotonic=deadline_monotonic,
     )
 
+    has_overvoltage_fail = bool(overvoltage_eval["has_overvoltage_fail"])
     diagnosis_summary = solved["diagnosis_summary"]
-    causal_chain = solved["what_if_causal_chain"]
-    actions = solved["recommended_actions"]
-    missing_info = solved["missing_information"]
-    det_follow_ups = list(solved["follow_up_questions"])
+    causal_chain = list(solved["what_if_causal_chain"]) + list(beginner_res["causal_chain"])
+    mandatory_ov_actions = list(beginner_res["actions"])
+    if has_overvoltage_fail:
+        # During active > 3.6 V ESP32 over-voltage FAIL, surface ONLY authoritative deterministic stop-power
+        # hardware action plus post-isolation pure-software actions (never live-power probing/hardware mods).
+        safe_sw_actions = [
+            act.model_copy(
+                update={
+                    "action": (
+                        act.action
+                        if act.action.startswith(("斷電", "隔離"))
+                        else f"斷電並隔離過壓路徑後再執行：{act.action}"
+                    )
+                }
+            )
+            for act in solved["recommended_actions"]
+            if act.domain == "software"
+        ]
+        actions = list(mandatory_ov_actions) + safe_sw_actions
+        diagnosis_summary = (
+            "【安全停機優先 · ESP32 > 3.6 V 過壓風險】偵測到 ESP32 GPIO 暴露於超過 3.6 V 絕對最大額定值路徑，"
+            "請立即斷電並移除／隔離過壓來源後，再處理其餘項目。"
+            f"{diagnosis_summary}"
+        )
+    else:
+        actions = list(mandatory_ov_actions) + list(solved["recommended_actions"])
+        if solved["domain"] == "generic" and beginner_res["findings"]:
+            highlights = "；".join(f"{f.label}（{f.status}）" for f in beginner_res["findings"][:3])
+            diagnosis_summary = f"【EE 基礎檢核 · Layer {solved['current_layer']}】已偵測到：{highlights}。{diagnosis_summary}"
+    # Re-number combined deterministic actions cleanly from priority 1..N
+    actions = [act.model_copy(update={"priority": min(20, idx)}) for idx, act in enumerate(actions, start=1)]
+    missing_info = list(solved["missing_information"])
+    det_follow_ups = list(solved["follow_up_questions"]) + list(beginner_res["follow_ups"])
     follow_ups = list(det_follow_ups)
 
-    # Authoritative deterministic safety/upload follow-ups MUST override any same-ID LLM question verbatim
+    # Authoritative deterministic safety/upload/missing-wiring follow-ups MUST override any same-ID LLM question verbatim
     mandatory_det_fqs: dict[str, FollowUpQuestion] = {}
     for det_fq in det_follow_ups:
-        if det_fq.id.startswith(("q_onboard", "q_upload")):
+        if det_fq.id.startswith(("q_onboard", "q_upload")) or det_fq.id in ("q_sdo_pullup", "q_esp32_overvoltage"):
             mandatory_det_fqs[det_fq.id] = det_fq
     for raw_fq in project.get("hardware_follow_ups", []):
         if isinstance(raw_fq, dict):
@@ -216,11 +317,13 @@ def run_project_analysis(project: dict[str, Any]) -> tuple[DiagnosisReport, dict
             if fq_obj.id.startswith(("q_onboard", "q_upload")):
                 mandatory_det_fqs.setdefault(fq_obj.id, fq_obj)
 
-    if llm_res["llm_override"] is not None:
+    # Defense-in-depth: never apply LLM free-text override to user-visible output when active > 3.6 V FAIL is enforced
+    if llm_res["llm_override"] is not None and not has_overvoltage_fail:
         ov = llm_res["llm_override"]
         diagnosis_summary = ov["diagnosis_summary"]
         causal_chain = [WhatIfCausalItem.model_validate(item) for item in ov["what_if_causal_chain"]]
-        actions = [RecommendedAction.model_validate(item) for item in ov["recommended_actions"]]
+        llm_actions = [RecommendedAction.model_validate(item) for item in ov["recommended_actions"]]
+        actions = llm_actions
         missing_info = list(ov["missing_information"])
         llm_fqs = [FollowUpQuestion.model_validate(item) for item in ov["follow_up_questions"]]
         follow_ups = [fq for fq in llm_fqs if fq.id not in mandatory_det_fqs]

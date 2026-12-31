@@ -16,10 +16,14 @@ from pydantic import ValidationError
 from analyzers.circuit_analyzer import (
     analyze_circuit,
     extract_parsed_netlist,
+    filter_valid_manual_measurements,
+    has_layer2_evidence,
     has_netlist_topology,
+    is_parsed_netlist_entry,
     normalize_hardware_files,
 )
 from analyzers.code_analyzer import analyze_firmware
+from analyzers.jlc_bom import MAX_BOM_FILES, parse_jlc_bom_csv
 from analyzers.measurement_analyzer import (
     analyze_waveform_metrics,
     downsample_waveform,
@@ -69,6 +73,96 @@ def _decode_strict_json_object(raw: dict[str, Any] | str) -> dict[str, Any]:
             raise ValueError("JSON netlist payload must be a JSON object")
         return parsed
     raise ValueError("JSON netlist payload must be a JSON object")
+
+
+def _merge_hardware_files(
+    existing: list[dict[str, Any]],
+    incoming: list[dict[str, Any]] | None,
+) -> tuple[list[dict[str, Any]], list[str], dict[tuple[str, str], str]]:
+    """Merge hardware_files sequentially by (kind, name) with strict non-downgrade safety precedence & BOM file cap.
+
+    1. Incoming unparsed/unsupported files NEVER overwrite an existing parsed entry of the same (kind, name).
+    2. Lower-trust JSON BOM (`json_hardware_file`) NEVER overwrites an existing verified multipart BOM
+       (`multipart_upload`), so a safety conflict on a verified BOM cannot be cleared by a truncated/JSON BOM.
+    3. Distinct valid BOM files are capped at MAX_BOM_FILES at intake (extra BOMs stay unparsed, never silently parsed+dropped).
+    4. Uploading a BOM never wipes an existing netlist.json and vice versa.
+    """
+    if incoming is None:
+        return list(existing), [], {}
+
+    merged = [dict(item) for item in existing if isinstance(item, dict)]
+    merge_warnings: list[str] = []
+    status_overrides: dict[tuple[str, str], str] = {}
+    index_by_key: dict[tuple[str, str], int] = {
+        (str(item.get("kind", "")).strip().lower(), str(item.get("name", "")).strip().lower()): idx
+        for idx, item in enumerate(merged)
+    }
+
+    def _parsed_bom_count() -> int:
+        return sum(
+            1
+            for item in merged
+            if str(item.get("kind", "")).strip().lower() == "bom" and item.get("parse_status") == "parsed"
+        )
+
+    for inc in incoming:
+        key = (str(inc.get("kind", "")).strip().lower(), str(inc.get("name", "")).strip().lower())
+        existing_pos = index_by_key.get(key)
+        existing_is_parsed = existing_pos is not None and merged[existing_pos].get("parse_status") == "parsed"
+
+        # A newly validated JSON netlist (even with a different filename or kind='schematic' .json)
+        # becomes the single active parsed netlist while keeping all BOMs and invalid-upload protections intact!
+        if is_parsed_netlist_entry(inc):
+            merged = [item for item in merged if not is_parsed_netlist_entry(item)]
+            merged.append(dict(inc))
+            index_by_key = {
+                (str(item.get("kind", "")).strip().lower(), str(item.get("name", "")).strip().lower()): idx
+                for idx, item in enumerate(merged)
+            }
+            continue
+
+        # Enforce MAX_BOM_FILES on EVERY operation that would increase the parsed BOM count
+        # (both new BOM filenames AND re-uploading an earlier unparsed/capped BOM filename as parsed!)
+        if key[0] == "bom" and inc.get("parse_status") == "parsed" and not existing_is_parsed:
+            if _parsed_bom_count() >= MAX_BOM_FILES:
+                msg = f"BOM 檔案數量已達上限（{MAX_BOM_FILES} 份），額外檔案 {inc.get('name')} 已標記為 unparsed 並拒絕靜默納管。"
+                merge_warnings.append(msg)
+                status_overrides[key] = msg
+                capped_entry = dict(inc)
+                capped_entry["parse_status"] = "unparsed"
+                capped_entry["content"] = None
+                if existing_pos is not None:
+                    merged[existing_pos] = capped_entry
+                else:
+                    index_by_key[key] = len(merged)
+                    merged.append(capped_entry)
+                continue
+
+        if existing_pos is not None:
+            prev = merged[existing_pos]
+            prev_parsed = prev.get("parse_status") == "parsed"
+            inc_invalid = inc.get("parse_status") in ("unparsed", "unsupported")
+            if prev_parsed and inc_invalid:
+                merge_warnings.append(
+                    f"已保留先前已驗證的 {prev.get('name')}（同名無效／未解析上傳不得覆蓋既有安全證據）。"
+                )
+                continue
+            if (
+                prev_parsed
+                and str(prev.get("kind", "")).lower() == "bom"
+                and prev.get("provenance") == "multipart_upload"
+                and inc.get("provenance") != "multipart_upload"
+            ):
+                merge_warnings.append(
+                    f"已保留先前經 multipart 驗證的 BOM {prev.get('name')}（JSON BOM 僅供參考，不得覆蓋已驗證 multipart BOM）。"
+                )
+                continue
+            merged[existing_pos] = dict(inc)
+        else:
+            index_by_key[key] = len(merged)
+            merged.append(dict(inc))
+
+    return merged, merge_warnings, status_overrides
 
 
 def _derive_project_waveform_context(
@@ -193,6 +287,59 @@ async def _parse_evidence_payload(request: Request) -> EvidenceUpdateRequest:
                     "kind": "netlist" if is_json_upload else "schematic",
                     "content": text,
                     "parse_status": "parsed" if is_json_upload else "unparsed",
+                    "provenance": "multipart_upload",
+                }
+            )
+
+        # Handle uploaded JLCPCB / EasyEDA BOM CSV (strict UploadFile, reject duplicates & plain-text)
+        bom_fields = form.getlist("bom_file")
+        if len(bom_fields) > 1:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "DUPLICATE_BOM_FILE_FIELD",
+                    "parse_status": "unparsed",
+                    "filename": "bom.csv",
+                    "reason": "單次 multipart 請求不允許重複的 bom_file 欄位。",
+                    "supported_formats": ["嘉立創／EasyEDA BOM CSV (.csv) multipart UploadFile"],
+                    "follow_up_question": "請每次上傳單一 bom_file 欄位。",
+                },
+            )
+        if bom_fields:
+            bom_field = bom_fields[0]
+            if not hasattr(bom_field, "read"):
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        "code": "RAW_FILE_MUST_BE_MULTIPART_UPLOAD",
+                        "parse_status": "unparsed",
+                        "filename": "bom.csv",
+                        "reason": "multipart bom_file 欄位必須以原始檔案上傳以便解碼前驗證位元組。",
+                        "supported_formats": ["嘉立創／EasyEDA BOM CSV (.csv) multipart UploadFile"],
+                        "follow_up_question": "請以 multipart 檔案欄位上傳原始 UTF-8 BOM CSV。",
+                    },
+                )
+            raw_bom_bytes = await bom_field.read(MAX_UPLOAD_BYTES + 1)
+            if len(raw_bom_bytes) > MAX_UPLOAD_BYTES:
+                raise HTTPException(status_code=413, detail="Uploaded BOM CSV exceeds 2 MB limit")
+            bom_fname = getattr(bom_field, "filename", None) or "bom.csv"
+            bom_mime = (getattr(bom_field, "content_type", None) or "").lower()
+            try:
+                bom_text = validate_raw_multipart_upload(
+                    raw_bom_bytes,
+                    filename=bom_fname,
+                    content_type=bom_mime,
+                    field_kind="bom",
+                )
+            except UploadRejectedError as err:
+                raise HTTPException(status_code=err.status_code, detail=err.to_http_detail()) from err
+            hw_files.append(
+                {
+                    "name": bom_fname,
+                    "kind": "bom",
+                    "content": bom_text,
+                    "parse_status": "parsed",
+                    "provenance": "multipart_upload",
                 }
             )
 
@@ -209,9 +356,21 @@ async def _parse_evidence_payload(request: Request) -> EvidenceUpdateRequest:
     except (ValueError, json.JSONDecodeError) as exc:
         raise HTTPException(status_code=422, detail="Invalid JSON request body") from exc
     try:
-        return EvidenceUpdateRequest.model_validate(raw_body)
+        parsed_req = EvidenceUpdateRequest.model_validate(raw_body)
     except ValidationError as exc:
         raise HTTPException(status_code=422, detail=exc.errors()) from exc
+    # Security invariant: NEVER trust client-declared provenance on JSON requests!
+    # Only genuine multipart UploadFile fields parsed above receive server-assigned "multipart_upload".
+    if parsed_req.hardware_files:
+        parsed_req = parsed_req.model_copy(
+            update={
+                "hardware_files": [
+                    hf.model_copy(update={"provenance": "json_hardware_file"})
+                    for hf in parsed_req.hardware_files
+                ]
+            }
+        )
+    return parsed_req
 
 
 def build_projects_router(store: ProjectStore) -> APIRouter:
@@ -316,10 +475,36 @@ def build_projects_router(store: ProjectStore) -> APIRouter:
             seen_fq_ids: set[str] = set()
             for hf in payload.hardware_files:
                 classified = classify_json_hardware_file(hf)
+                eff_kind = classified["kind"]
                 p_status = classified["parse_status"]
+                prov = hf.provenance or "json_hardware_file"
                 clean_content: str | None = None
                 status_msg = classified["warning"] or ("結構化網表已驗證" if p_status == "parsed" else "未解析（無內容）")
-                if classified["allow_parse"] and hf.content is not None:
+                if classified.get("allow_bom_parse") and hf.content is not None:
+                    parsed_bom = parse_jlc_bom_csv(hf.content, filename=hf.name, provenance=prov)
+                    hw_format_warns.extend(parsed_bom["warnings"])
+                    if parsed_bom["valid"]:
+                        red_bom = redact_sensitive_text(hf.content)
+                        clean_content = red_bom.text
+                        hw_red_warns.extend(red_bom.warnings)
+                        p_status = "parsed"
+                        status_msg = f"嘉立創／EasyEDA BOM CSV 已驗證（{parsed_bom['designator_count']} 個位號）"
+                    else:
+                        p_status = "unparsed"
+                        clean_content = None
+                        status_msg = parsed_bom["warnings"][0] if parsed_bom["warnings"] else f"BOM 檔案 {hf.name} 無法解析。"
+                        if "q_upload_hw_format" not in seen_fq_ids:
+                            seen_fq_ids.add("q_upload_hw_format")
+                            hw_follow_ups.append(
+                                FollowUpQuestion(
+                                    id="q_upload_hw_format",
+                                    question=f"BOM 檔案 {hf.name} 格式或表頭無法安全解析，請於嘉立創 EDA 重新匯出含 Designator 與 Comment/Value 欄位的 UTF-8 BOM CSV。",
+                                    why_needed="避免缺表頭或超限 CSV 產生誤導性的元件比對（維持 PENDING）。",
+                                    suggested_options=["重新匯出嘉立創 BOM CSV", "上傳結構化 netlist.json"],
+                                    target_layer=2,
+                                ).model_dump()
+                            )
+                elif classified["allow_parse"] and hf.content is not None:
                     # Decode inner JSON first so escaped \uFFFD / \u0000 and empty/[null] topology are checked before redaction
                     try:
                         raw_parsed_obj = _decode_strict_json_object(hf.content)
@@ -372,15 +557,16 @@ def build_projects_router(store: ProjectStore) -> APIRouter:
                 incoming_hw.append(
                     {
                         "name": hf.name,
-                        "kind": hf.kind,
+                        "kind": eff_kind,
                         "content": clean_content,
                         "parse_status": p_status,
+                        "provenance": prov,
                     }
                 )
                 hw_file_statuses.append(
                     {
                         "name": hf.name,
-                        "kind": hf.kind,
+                        "kind": eff_kind,
                         "parse_status": p_status,
                         "message": status_msg,
                     }
@@ -388,7 +574,9 @@ def build_projects_router(store: ProjectStore) -> APIRouter:
 
         incoming_netlist: Any = None
         has_new_netlist = payload.netlist_json is not None
+        has_valid_new_netlist = False
         nl_red_warns: list[str] = []
+        nl_format_warns: list[str] = []
         if has_new_netlist:
             if contains_lossy_or_nul(payload.netlist_json):
                 raise HTTPException(
@@ -418,9 +606,16 @@ def build_projects_router(store: ProjectStore) -> APIRouter:
                         "follow_up_question": "請上傳有效 UTF-8 編碼的 netlist.json。",
                     },
                 )
-            incoming_netlist, _, nl_red_warns = redact_json_text_or_object(payload.netlist_json, strict_json=True)
+            if has_netlist_topology(raw_nl_obj):
+                incoming_netlist, _, nl_red_warns = redact_json_text_or_object(payload.netlist_json, strict_json=True)
+                has_valid_new_netlist = True
+            else:
+                nl_format_warns.append(
+                    "提供的 netlist_json 未包含有效 components 或 nets 拓撲，已忽略空網表並保留先前已驗證的網表證據。"
+                )
 
-        incoming_meas = [m.model_dump() for m in payload.manual_measurements] if payload.manual_measurements else None
+        valid_incoming_meas = filter_valid_manual_measurements(payload.manual_measurements)
+        incoming_meas = valid_incoming_meas if valid_incoming_meas else None
 
         # Derive current project's VDD & I2C clock mode via the EXACT same analyzers used by pipeline.py!
         try:
@@ -429,11 +624,20 @@ def build_projects_router(store: ProjectStore) -> APIRouter:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         eff_qa = dict(snap.get("qa_answers", {}))
         eff_qa.update(incoming_qa)
+        eff_hw_preview, _, _ = _merge_hardware_files(list(snap.get("hardware_files", [])), incoming_hw)
+        has_new_valid_hw_netlist_preview = bool(incoming_hw and any(is_parsed_netlist_entry(h) for h in incoming_hw))
+        if has_valid_new_netlist and not has_new_valid_hw_netlist_preview:
+            eff_hw_preview = [item for item in eff_hw_preview if not is_parsed_netlist_entry(item)]
+        preview_nl = (
+            incoming_netlist
+            if has_valid_new_netlist
+            else (None if has_new_valid_hw_netlist_preview else snap.get("netlist_json"))
+        )
         vdd_v, spec_limit_ns, project_domain_hint = _derive_project_waveform_context(
             firmware_files=list(snap.get("firmware_files", [])),
             symptom=str(snap.get("symptom", "")),
-            hardware_files=incoming_hw if incoming_hw is not None else list(snap.get("hardware_files", [])),
-            netlist_json=incoming_netlist if has_new_netlist else snap.get("netlist_json"),
+            hardware_files=eff_hw_preview,
+            netlist_json=preview_nl,
             qa_answers=eff_qa,
         )
 
@@ -490,15 +694,31 @@ def build_projects_router(store: ProjectStore) -> APIRouter:
                     # Sample-less summary: keep original summary metrics intact for /analyze while GET /waveform computes honest warn badges dynamically
                     new_wf_dict = payload.waveform_summary.model_dump(exclude_none=True)
 
+        merge_status_overrides: dict[tuple[str, str], str] = {}
+
         def _merge(cur: dict[str, Any]) -> dict[str, Any]:
             qa_merged = dict(cur.get("qa_answers", {}))
             qa_merged.update(incoming_qa)
 
             red_warnings = list(cur.get("redaction_warnings", [])) + qa_red_warns + hw_red_warns + nl_red_warns
-            hw_files = incoming_hw if incoming_hw is not None else list(cur.get("hardware_files", []))
-            hw_warnings = list(hw_format_warns) if incoming_hw is not None else list(cur.get("hardware_warnings", []))
+            hw_files, merge_warns, overrides = _merge_hardware_files(list(cur.get("hardware_files", [])), incoming_hw)
+            merge_status_overrides.clear()
+            merge_status_overrides.update(overrides)
+            hw_warnings = (
+                list(hw_format_warns) + merge_warns + nl_format_warns
+                if (incoming_hw is not None or nl_format_warns)
+                else list(cur.get("hardware_warnings", []))
+            )
             hw_fqs = list(hw_follow_ups) if incoming_hw is not None else list(cur.get("hardware_follow_ups", []))
-            netlist_val = incoming_netlist if has_new_netlist else cur.get("netlist_json")
+            has_new_valid_hw_netlist = bool(incoming_hw and any(is_parsed_netlist_entry(h) for h in incoming_hw))
+            if has_valid_new_netlist and not has_new_valid_hw_netlist:
+                # Replace prior active hardware_files netlist cleanly when a newer valid netlist_json arrives
+                hw_files = [item for item in hw_files if not is_parsed_netlist_entry(item)]
+            netlist_val = (
+                incoming_netlist
+                if has_valid_new_netlist
+                else (None if has_new_valid_hw_netlist else cur.get("netlist_json"))
+            )
             manual_meas = incoming_meas if incoming_meas is not None else list(cur.get("manual_measurements", []))
             confirmed_hs_val = (
                 sorted(sanitize_confirmed_hotspots(payload.confirmed_hotspots))
@@ -542,10 +762,14 @@ def build_projects_router(store: ProjectStore) -> APIRouter:
                     )
 
             onboard = payload.onboard_pullup_confirmed or cur.get("onboard_pullup_confirmed", "unknown")
-            # Single-source-of-truth Layer 2 netlist check using the EXACT same normalization & extract_parsed_netlist as pipeline.py
-            parsed_nl_check, _, _ = extract_parsed_netlist(normalize_hardware_files(hw_files), netlist_val)
-            has_valid_netlist = parsed_nl_check is not None
-            layer = 3 if has_valid_wf else (2 if (qa_merged or has_valid_netlist or manual_meas) else 1)
+            # Single-source-of-truth Layer 2 check shared with /analyze (netlist OR valid BOM OR QA OR manual_measurements)
+            has_l2 = has_layer2_evidence(
+                hardware_files=hw_files,
+                netlist_json=netlist_val,
+                qa_answers=qa_merged,
+                manual_measurements=manual_meas,
+            )
+            layer = 3 if has_valid_wf else (2 if has_l2 else 1)
 
             cur.update(
                 {
@@ -579,6 +803,11 @@ def build_projects_router(store: ProjectStore) -> APIRouter:
             "warnings": list(updated.get("waveform_warnings", [])) + list(updated.get("hardware_warnings", [])),
         }
         if hw_file_statuses:
+            for st in hw_file_statuses:
+                k = (str(st.get("kind", "")).strip().lower(), str(st.get("name", "")).strip().lower())
+                if k in merge_status_overrides:
+                    st["parse_status"] = "unparsed"
+                    st["message"] = merge_status_overrides[k]
             resp_payload["hardware_file_statuses"] = hw_file_statuses
         return resp_payload
 
