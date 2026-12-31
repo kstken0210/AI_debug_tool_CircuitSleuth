@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { ArrowLeft, CheckCircle2, XCircle, AlertTriangle } from 'lucide-react'
+import { CalculatorContextSeed } from '../../types/diagnosis'
 
 export type CalcId =
   | 'i2c'
@@ -110,24 +111,34 @@ const CATALOG: CalcCatalogItem[] = [
 interface CalculatorToolProps {
   recommendedCalcId?: string
   requestedCalcId?: string | null
+  contextSeed?: CalculatorContextSeed
+  customRpOverride?: number | null
   onClearRequested?: () => void
 }
 
 export const CalculatorTool: React.FC<CalculatorToolProps> = ({
   recommendedCalcId,
   requestedCalcId,
+  contextSeed,
+  customRpOverride,
   onClearRequested,
 }) => {
   const [selectedCalc, setSelectedCalc] = useState<CalcId | null>(null)
   const [category, setCategory] = useState<CalcCategory>('all')
+  const [activeRpOverride, setActiveRpOverride] = useState<number | null>(null)
 
   // Jump straight into a specific calculator when triggered from Diagnosis / Copilot
   useEffect(() => {
     if (requestedCalcId && CATALOG.some((c) => c.id === requestedCalcId)) {
       setSelectedCalc(requestedCalcId as CalcId)
+      if (customRpOverride !== undefined && customRpOverride !== null) {
+        setActiveRpOverride(customRpOverride)
+      } else {
+        setActiveRpOverride(null)
+      }
       onClearRequested?.()
     }
-  }, [requestedCalcId, onClearRequested])
+  }, [requestedCalcId, customRpOverride, onClearRequested])
 
   if (!selectedCalc) {
     const filtered =
@@ -247,9 +258,15 @@ export const CalculatorTool: React.FC<CalculatorToolProps> = ({
       </div>
 
       {/* Render Active Calculator */}
-      {selectedCalc === 'i2c' && <I2cCalc />}
-      {selectedCalc === 'can' && <CanCalc />}
-      {selectedCalc === 'mosfet' && <MosfetCalc />}
+      {selectedCalc === 'i2c' && (
+        <I2cCalc seed={contextSeed?.i2c} sourceLabel={contextSeed?.sourceLabel} rpOverride={activeRpOverride} />
+      )}
+      {selectedCalc === 'can' && (
+        <CanCalc seed={contextSeed?.can} sourceLabel={contextSeed?.sourceLabel} />
+      )}
+      {selectedCalc === 'mosfet' && (
+        <MosfetCalc seed={contextSeed?.mosfet} sourceLabel={contextSeed?.sourceLabel} />
+      )}
       {selectedCalc === 'regulator' && <RegulatorCalc />}
       {selectedCalc === 'led' && <LedCalc />}
       {selectedCalc === 'divider' && <DividerCalc />}
@@ -286,15 +303,51 @@ const StatusRow: React.FC<{ label: string; pass: boolean; text?: string }> = ({
 /* ========================================================================== */
 /* 1. I2C Pull-Up & Rise Time                                                 */
 /* ========================================================================== */
-const I2cCalc: React.FC = () => {
-  const [rp, setRp] = useState(4.7)
-  const [cb, setCb] = useState(100)
-  const [vcc, setVcc] = useState(3.3)
+const I2cCalc: React.FC<{
+  seed?: CalculatorContextSeed['i2c']
+  sourceLabel?: string
+  rpOverride?: number | null
+}> = ({ seed, sourceLabel, rpOverride }) => {
+  const [rp, setRp] = useState(rpOverride ?? seed?.rpKohm ?? 4.7)
+  const [cb, setCb] = useState(seed?.cbPf ?? 100)
+  const [vcc, setVcc] = useState(seed?.vcc ?? 3.3)
+
+  useEffect(() => {
+    if (rpOverride !== null && rpOverride !== undefined) {
+      setRp(rpOverride)
+    } else if (seed) {
+      setRp(seed.rpKohm)
+      setCb(seed.cbPf)
+      setVcc(seed.vcc)
+    }
+  }, [seed, rpOverride])
+
   const trNs = Math.round(0.8473 * rp * cb)
   const iolMa = Number((vcc / rp).toFixed(2))
 
   return (
     <div className="space-y-5">
+      {seed && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#F8F9FB] px-4 py-3 text-xs ring-1 ring-[#E5E7EB]">
+          <span className="text-[#374151]">
+            已帶入目前專案參數：<strong>{sourceLabel || 'Zone A I2C'}</strong>
+            {rpOverride !== null && rpOverride !== undefined
+              ? `（試算覆蓋為 ${rpOverride} kΩ）`
+              : `（${seed.rpKohm} kΩ / ${seed.cbPf} pF）`}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setRp(seed.recommendedRpKohm)
+              setCb(seed.recommendedCbPf)
+            }}
+            className="rounded-lg bg-[#111827] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#1F2937]"
+          >
+            套用建議修復值 ({seed.recommendedRpKohm}kΩ / {seed.recommendedCbPf}pF)
+          </button>
+        </div>
+      )}
+
       <div className="flex flex-wrap gap-2">
         {[
           { l: '故障 47kΩ / 470pF', r: 47, c: 470 },
@@ -364,14 +417,40 @@ const I2cCalc: React.FC = () => {
 /* ========================================================================== */
 /* 2. CAN Bus Termination                                                     */
 /* ========================================================================== */
-const CanCalc: React.FC = () => {
-  const [count, setCount] = useState(2)
-  const [rEach, setREach] = useState(120)
+const CanCalc: React.FC<{
+  seed?: CalculatorContextSeed['can']
+  sourceLabel?: string
+}> = ({ seed, sourceLabel }) => {
+  const [count, setCount] = useState(seed?.count ?? 2)
+  const [rEach, setREach] = useState(seed?.rEach ?? 120)
+
+  useEffect(() => {
+    if (seed) {
+      setCount(seed.count)
+      setREach(seed.rEach)
+    }
+  }, [seed])
+
   const req = count === 0 ? Infinity : Number((rEach / count).toFixed(1))
   const isOk = req >= 54 && req <= 66
 
   return (
-    <div className="grid gap-6 md:grid-cols-2">
+    <div className="space-y-5">
+      {seed && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#F8F9FB] px-4 py-3 text-xs ring-1 ring-[#E5E7EB]">
+          <span className="text-[#374151]">
+            已帶入目前專案參數：<strong>{sourceLabel || 'Zone C CAN'}</strong>（目前 {seed.count} 顆終端電阻）
+          </span>
+          <button
+            type="button"
+            onClick={() => setCount(seed.recommendedCount)}
+            className="rounded-lg bg-[#111827] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#1F2937]"
+          >
+            套用建議修復值 ({seed.recommendedCount} × 120Ω)
+          </button>
+        </div>
+      )}
+      <div className="grid gap-6 md:grid-cols-2">
       <div className="space-y-5 rounded-xl bg-white p-5 ring-1 ring-[#E5E7EB]">
         <div>
           <div className="mb-2 text-xs font-semibold">匯流排上接入的終端電阻數量</div>
@@ -407,6 +486,7 @@ const CanCalc: React.FC = () => {
           text={count === 0 ? '缺終端' : count === 1 ? '少一端' : count > 2 ? '過重載' : '60Ω 正常'}
         />
       </div>
+      </div>
     </div>
   )
 }
@@ -414,12 +494,24 @@ const CanCalc: React.FC = () => {
 /* ========================================================================== */
 /* 3. MOSFET Conduction Loss & Gate Drive                                     */
 /* ========================================================================== */
-const MosfetCalc: React.FC = () => {
-  const [idA, setIdA] = useState(1.5)
-  const [rdsMohm, setRdsMohm] = useState(44)
-  const [vgsDrive, setVgsDrive] = useState(3.3)
-  const [vgsRated, setVgsRated] = useState(10)
+const MosfetCalc: React.FC<{
+  seed?: CalculatorContextSeed['mosfet']
+  sourceLabel?: string
+}> = ({ seed, sourceLabel }) => {
+  const [idA, setIdA] = useState(seed?.idA ?? 1.5)
+  const [rdsMohm, setRdsMohm] = useState(seed?.rdsMohm ?? 44)
+  const [vgsDrive, setVgsDrive] = useState(seed?.vgsDrive ?? 3.3)
+  const [vgsRated, setVgsRated] = useState(seed?.vgsRated ?? 10)
   const [rthJa, setRthJa] = useState(62)
+
+  useEffect(() => {
+    if (seed) {
+      setIdA(seed.idA)
+      setRdsMohm(seed.rdsMohm)
+      setVgsDrive(seed.vgsDrive)
+      setVgsRated(seed.vgsRated)
+    }
+  }, [seed])
 
   const underDriven = vgsDrive < vgsRated
   const effectiveRdsOhm = (rdsMohm / 1000) * (underDriven ? 25 : 1)
@@ -428,7 +520,25 @@ const MosfetCalc: React.FC = () => {
   const tjEst = Math.round(25 + pCond * rthJa)
 
   return (
-    <div className="grid gap-6 md:grid-cols-2">
+    <div className="space-y-5">
+      {seed && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#F8F9FB] px-4 py-3 text-xs ring-1 ring-[#E5E7EB]">
+          <span className="text-[#374151]">
+            已帶入目前專案參數：<strong>{sourceLabel || 'Zone D MOSFET'}</strong>（V_GS={seed.vgsDrive}V / 規格 {seed.vgsRated}V）
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setVgsRated(seed.recommendedVgsRated)
+              setRdsMohm(seed.recommendedRdsMohm)
+            }}
+            className="rounded-lg bg-[#111827] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#1F2937]"
+          >
+            套用邏輯電平 AO3400A
+          </button>
+        </div>
+      )}
+      <div className="grid gap-6 md:grid-cols-2">
       <div className="space-y-4 rounded-xl bg-white p-5 ring-1 ring-[#E5E7EB]">
         <div className="grid grid-cols-2 gap-3">
           <div>
@@ -473,6 +583,7 @@ const MosfetCalc: React.FC = () => {
         </div>
         <StatusRow label="V_GS 滿足規格書導通條件" pass={!underDriven} />
         <StatusRow label={`估計結溫 T_j ≈ ${tjEst}°C (室溫 25°C)`} pass={tjEst < 110} />
+      </div>
       </div>
     </div>
   )

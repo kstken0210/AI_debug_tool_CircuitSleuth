@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import {
   Send,
   Paperclip,
@@ -9,19 +9,14 @@ import {
 } from 'lucide-react'
 import { DiagnosisReport } from '../types/diagnosis'
 import { ToolId } from './WorkbenchSidebar'
+import { CopilotLink, getQuickPromptChips } from '../utils/copilotResponder'
 
 export interface ChatMessage {
   id: string
   role: 'assistant' | 'user'
   content: string
   timestamp: string
-  links?: {
-    label: string
-    tool: ToolId
-    codeFile?: string
-    codeLine?: number
-    calcId?: string
-  }[]
+  links?: CopilotLink[]
 }
 
 interface CopilotPanelProps {
@@ -35,11 +30,16 @@ interface CopilotPanelProps {
     kind: 'code' | 'hardware' | 'csv',
     name: string,
     content: string,
-    size: number
+    file: File
   ) => void
   onNavigateLink: (
     tool: ToolId,
-    opts?: { codeFile?: string; codeLine?: number; calcId?: string }
+    opts?: {
+      codeFile?: string
+      codeLine?: number
+      calcId?: string
+      rpOverride?: number
+    }
   ) => void
 }
 
@@ -73,7 +73,12 @@ export const CopilotPanel: React.FC<CopilotPanelProps> = ({
 }) => {
   const [draft, setDraft] = useState('')
   const fileRef = useRef<HTMLInputElement>(null)
+  const messagesEndRef = useRef<HTMLDivElement>(null)
   const strength = STRENGTH_META[report.evidence_strength]
+
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
+  }, [messages.length, report.follow_up_questions.length])
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault()
@@ -91,7 +96,7 @@ export const CopilotPanel: React.FC<CopilotPanelProps> = ({
       const content = String(reader.result || '')
       const lower = file.name.toLowerCase()
       if (lower.endsWith('.csv') || lower.endsWith('.vcd')) {
-        onAttachFile('csv', file.name, content, file.size)
+        onAttachFile('csv', file.name, content, file)
       } else if (
         lower.endsWith('.kicad_sch') ||
         lower.endsWith('.kicad_pcb') ||
@@ -99,9 +104,9 @@ export const CopilotPanel: React.FC<CopilotPanelProps> = ({
         lower.endsWith('.json') ||
         lower.endsWith('.pdf')
       ) {
-        onAttachFile('hardware', file.name, content, file.size)
+        onAttachFile('hardware', file.name, content, file)
       } else {
-        onAttachFile('code', file.name, content, file.size)
+        onAttachFile('code', file.name, content, file)
       }
     }
     reader.readAsText(file)
@@ -188,6 +193,7 @@ export const CopilotPanel: React.FC<CopilotPanelProps> = ({
                           codeFile: lk.codeFile,
                           codeLine: lk.codeLine,
                           calcId: lk.calcId,
+                          rpOverride: lk.rpOverride,
                         })
                       }
                       className="inline-flex items-center gap-1 rounded-md bg-[#F3F4F6] px-2 py-1 text-[11px] font-medium text-[#2563EB] hover:bg-[#E5E7EB]"
@@ -233,13 +239,27 @@ export const CopilotPanel: React.FC<CopilotPanelProps> = ({
             ))}
           </div>
         )}
+        <div ref={messagesEndRef} />
       </div>
 
-      {/* Composer */}
+      {/* Composer with Context-Aware Quick Prompt Chips */}
       <form
         onSubmit={handleSubmit}
         className="border-t border-[#E5E7EB] bg-white p-3.5"
       >
+        <div className="mb-2.5 flex flex-wrap gap-1.5">
+          {getQuickPromptChips(report).map((chip) => (
+            <button
+              key={chip}
+              type="button"
+              onClick={() => onSendMessage(chip)}
+              className="rounded-md bg-[#F3F4F6] px-2 py-1 text-left text-[10.5px] font-medium text-[#374151] transition-colors hover:bg-[#E5E7EB] hover:text-[#111827]"
+            >
+              {chip}
+            </button>
+          ))}
+        </div>
+
         <div className="flex items-end gap-2 rounded-xl border border-[#D8DCE3] bg-[#FAFBFC] px-3 py-2 focus-within:border-[#111827] focus-within:bg-white">
           <input
             ref={fileRef}
@@ -267,7 +287,7 @@ export const CopilotPanel: React.FC<CopilotPanelProps> = ({
               }
             }}
             rows={1}
-            placeholder="輸入問題（對話外殼預留）..."
+            placeholder="輸入追問或補充實測數據..."
             className="max-h-24 flex-1 resize-none bg-transparent py-1 text-xs text-[#111827] placeholder-[#9CA3AF] focus:outline-none"
           />
 

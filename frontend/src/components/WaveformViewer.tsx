@@ -99,7 +99,7 @@ export const WaveformViewer: React.FC<WaveformViewerProps> = ({ waveform }) => {
             className="rounded-xl bg-[#F8F9FB] px-4 py-3 ring-1 ring-[#E5E7EB]"
           >
             <div className="text-[11px] text-[#6B7280]">{m.label}</div>
-            <div className={`mt-1 font-mono text-base font-bold ${metricColor(m.status)}`}>
+            <div className={`mt-1 whitespace-nowrap font-mono text-[15px] font-bold ${metricColor(m.status)}`}>
               {m.value}
             </div>
             {m.subtext && (
