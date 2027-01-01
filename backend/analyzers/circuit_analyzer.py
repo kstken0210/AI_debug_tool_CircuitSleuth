@@ -12,12 +12,56 @@ import re
 from typing import Any
 
 from analyzers.jlc_bom import evaluate_bom_against_netlist, extract_parsed_bom
+from analyzers.kicad_parser import (
+    _is_ground_net,
+    _safe_rail_voltage_float,
+    extract_parsed_kicad_schematics,
+    is_power_domain_net_name,
+    looks_like_kicad_netlist,
+    parse_kicad_netlist,
+    rail_voltage_from_net_name,
+    voltages_conflict,
+)
 from analyzers.units import parse_7bit_i2c_addr, parse_capacitance_farad, parse_resistance_ohm
 from context.schemas import HardwareFilePayload
 from engineering.physics import calc_i2c_sink_current_ma
 
 _GPIO_RE = re.compile(r"GPIO(\d{1,2})\b", re.IGNORECASE)
-_PWR_NETS = frozenset({"3V3", "VDD", "VCC", "VDDIO"})
+_PWR_NETS = frozenset(
+    {
+        "3V3", "+3V3", "3.3V", "+3.3V", "VDD", "VCC", "VDDIO", "VCC_3V3", "VDD_3V3", "VDD3V3",
+        "5V", "+5V", "5.0V", "+5.0V", "5V0", "+5V0", "VCC_5V", "VDD_5V", "VBUS", "USB_5V",
+        "1V8", "+1V8", "1.8V", "+1.8V", "VCC_1V8", "VDD_1V8",
+        "4V2", "+4V2", "VBAT_4V2", "9V", "+9V",
+        "12V", "+12V", "VCC_12V", "VDD_12V", "24V", "+24V", "VCC_24V", "VDD_24V",
+    }
+)
+_NON_POWER_BUS_NETS = frozenset({"SDA", "SCL", "CANH", "CANL"})
+
+
+def _is_bus_signal_net(net_exact: str) -> bool:
+    """Return True for flat OR hierarchical I2C/CAN bus signal nets (`SDA`, `/Remote/SDA`, `SCL`, `/Remote/SCL`, etc.)."""
+    s = net_exact.strip()
+    if not s:
+        return False
+    leaf_u = s.rsplit("/", 1)[-1].strip().upper()
+    return leaf_u in _NON_POWER_BUS_NETS
+
+
+def _is_power_rail_net(net_exact: str) -> bool:
+    """Return True ONLY for genuinely named supply rails (never I2C/CAN flat/hierarchical bus signals, ground, or arbitrary `net_voltages` signals)."""
+    if _is_bus_signal_net(net_exact) or _is_ground_net(net_exact):
+        return False
+    s = net_exact.strip()
+    net_u = s.upper()
+    if net_u in _PWR_NETS:
+        return True
+    if s.startswith("/"):
+        leaf_u = s.rsplit("/", 1)[-1].strip().upper()
+        if leaf_u in _PWR_NETS:
+            return True
+    v = rail_voltage_from_net_name(net_exact, None, strict_power_prefix=True)
+    return v is not None and v != 0.0
 # Normalize Unicode hyphens/dashes (e.g. U+2011 non-breaking hyphen in `open‑drain`) before open-phrase matching
 _UNICODE_DASH_RE = re.compile(r"[\u2010-\u2015\u2212\uFE58\uFE63\uFF0D]")
 # Split composite clauses on half-width & full-width delimiters while keeping `label=value` intact so `SDO=1` is never mistaken for `1 ohm`!
@@ -277,7 +321,7 @@ def has_valid_netlist_value(raw: dict[str, Any] | str | None) -> bool:
 
 
 def is_parsed_netlist_entry(item: dict[str, Any] | HardwareFilePayload) -> bool:
-    """Single-source predicate identifying a validated JSON netlist entry (including kind='schematic' .json)."""
+    """Single-source predicate identifying a validated netlist entry (netlist.json or KiCad .net)."""
     if isinstance(item, HardwareFilePayload):
         status = item.parse_status
         kind = item.kind
@@ -290,9 +334,9 @@ def is_parsed_netlist_entry(item: dict[str, Any] | HardwareFilePayload) -> bool:
         return False
     kind_l = str(kind or "").strip().lower()
     name_l = str(name or "").strip().lower()
-    if kind_l == "bom":
+    if kind_l in ("bom", "kicad_sch"):
         return False
-    return kind_l == "netlist" or name_l.endswith(".json")
+    return kind_l == "netlist" or name_l.endswith((".json", ".net"))
 
 
 def normalize_hardware_files(
@@ -349,14 +393,17 @@ def has_layer2_evidence(
     if nl is not None:
         return True
     bom = extract_parsed_bom(hw_models)
-    return bool(bom["has_bom"])
+    if bom["has_bom"]:
+        return True
+    sch = extract_parsed_kicad_schematics(hw_models)
+    return bool(sch["has_kicad_sch"])
 
 
 def extract_parsed_netlist(
     hardware_files: list[HardwareFilePayload],
     netlist_json: dict[str, Any] | str | None,
 ) -> tuple[dict[str, Any] | None, str | None, list[str]]:
-    """Single-source-of-truth netlist.json extraction shared by circuit_analyzer and circuit_graph."""
+    """Single-source-of-truth netlist extraction (JSON netlist + KiCad .net) shared by circuit_analyzer and circuit_graph."""
     warnings: list[str] = []
     if isinstance(netlist_json, dict) and netlist_json:
         if has_netlist_topology(netlist_json):
@@ -375,14 +422,30 @@ def extract_parsed_netlist(
     for hf in reversed(hardware_files):
         if hf.parse_status in ("unsupported", "unparsed"):
             continue
-        if is_parsed_netlist_entry(hf) or (hf.parse_status is None and (hf.kind == "netlist" or hf.name.lower().endswith(".json"))):
-            if hf.content and hf.content.strip():
-                try:
-                    parsed = json.loads(hf.content.lstrip("\ufeff"))
-                    if has_netlist_topology(parsed):
-                        return parsed, hf.name, warnings
-                    warnings.append(f"硬體檔 {hf.name} 未包含有效 components 或 nets 拓撲。")
-                except json.JSONDecodeError:
+        name_l = hf.name.strip().lower()
+        kind_l = str(hf.kind or "").strip().lower()
+        if kind_l in ("bom", "kicad_sch"):
+            continue
+        is_nl_candidate = is_parsed_netlist_entry(hf) or (
+            hf.parse_status is None and (kind_l == "netlist" or name_l.endswith((".json", ".net")))
+        )
+        if is_nl_candidate and hf.content and hf.content.strip():
+            raw_content = hf.content.lstrip("\ufeff")
+            if looks_like_kicad_netlist(raw_content):
+                kicad_res = parse_kicad_netlist(raw_content, filename=hf.name)
+                warnings.extend(kicad_res.get("warnings", []))
+                if kicad_res.get("valid") and has_netlist_topology(kicad_res.get("netlist")):
+                    return kicad_res["netlist"], hf.name, warnings
+                continue
+            try:
+                parsed = json.loads(raw_content)
+                if has_netlist_topology(parsed):
+                    return parsed, hf.name, warnings
+                warnings.append(f"硬體檔 {hf.name} 未包含有效 components 或 nets 拓撲。")
+            except json.JSONDecodeError:
+                if name_l.endswith(".net"):
+                    warnings.append(f"KiCad 網表 {hf.name} 語法無法解析，已略過網表解析。")
+                else:
                     warnings.append(f"硬體檔 {hf.name} 不是有效 JSON，已略過結構化網表解析。")
     return None, None, warnings
 
@@ -411,6 +474,14 @@ def analyze_circuit(
         "bom_enrichment": {},
         "has_bom_netlist_conflict": False,
         "bom_netlist_conflicts": [],
+        "has_kicad_sch": False,
+        "kicad_sch_source_names": [],
+        "kicad_sch_component_count": 0,
+        "kicad_sch_net_labels": [],
+        "kicad_sch_power_rails": [],
+        "kicad_sch_enrichment": {},
+        "has_kicad_sch_netlist_conflict": False,
+        "kicad_sch_netlist_conflicts": [],
         "has_qa_netlist_conflict": False,
         "qa_netlist_conflicts": [],
         "has_esp32_gpio_overvoltage": False,
@@ -421,6 +492,10 @@ def analyze_circuit(
         "scl_pullup_complete": False,
         "has_pin_net_conflict": False,
         "pin_net_conflicts": [],
+        "has_pullup_rail_voltage_conflict": False,
+        "pullup_rail_voltage_conflicts": [],
+        "sda_pullup_rail_voltages": [],
+        "scl_pullup_rail_voltages": [],
         "has_can_topology": False,
         "source_name": source_name or "user_qa",
         "vcc_v": 3.3,
@@ -457,19 +532,24 @@ def analyze_circuit(
         components = netlist.get("components") if isinstance(netlist.get("components"), list) else []
         components_for_bom = components
         nets = netlist.get("nets") if isinstance(netlist.get("nets"), dict) else {}
+        net_voltages = netlist.get("net_voltages") if isinstance(netlist.get("net_voltages"), dict) else {}
         result["components_count"] = len(components)
         result["nets_count"] = len(nets)
 
-        # Build full physical pin -> net lookup & detect one-pin-on-multiple-nets contradictions
+        # Build full physical pin -> net lookup & detect one-pin-on-multiple-nets contradictions using EXACT net identities
+        # (so case-distinct nets like `SDA` vs `sda` NEVER silently collapse and hide a pin conflict!)
         comp_nets: dict[str, set[str]] = {}
+        comp_exact_nets: dict[str, set[str]] = {}
         comp_pin_nets: dict[str, dict[str, set[str]]] = {}
+        comp_pin_exact_nets: dict[str, dict[str, set[str]]] = {}
         comp_has_pinless: set[str] = set()
         pin_to_nets: dict[str, set[str]] = {}
         upper_nets: set[str] = set()
         for net_name, pins in nets.items():
             if not isinstance(net_name, str) or not net_name.strip() or not isinstance(pins, list):
                 continue
-            net_upper = net_name.strip().upper()
+            net_raw = net_name
+            net_upper = net_raw.strip().upper()
             upper_nets.add(net_upper)
             for pin in pins:
                 if not isinstance(pin, str) or not pin.strip():
@@ -485,13 +565,15 @@ def analyze_circuit(
                 if not ref_u:
                     continue
                 comp_nets.setdefault(ref_u, set()).add(net_upper)
+                comp_exact_nets.setdefault(ref_u, set()).add(net_raw)
                 if pin_u:
                     full_pin_key = f"{ref_u}.{pin_u}"
-                    pin_to_nets.setdefault(full_pin_key, set()).add(net_upper)
+                    pin_to_nets.setdefault(full_pin_key, set()).add(net_raw)
                     comp_pin_nets.setdefault(ref_u, {}).setdefault(pin_u, set()).add(net_upper)
+                    comp_pin_exact_nets.setdefault(ref_u, {}).setdefault(pin_u, set()).add(net_raw)
                 else:
                     comp_has_pinless.add(ref_u)
-                    pin_to_nets.setdefault(ref_u, set()).add(net_upper)
+                    pin_to_nets.setdefault(ref_u, set()).add(net_raw)
                 # Detect SDO tied to GND or 3V3/VDD
                 if pin_u == "SDO":
                     if net_upper in ("GND", "VSS"):
@@ -508,10 +590,27 @@ def analyze_circuit(
                     if gm:
                         result["wired_output_gpios"].append({"net": net_name, "gpio": int(gm.group(1)), "pin": pin_str})
 
+        conflict_by_pin: dict[str, set[str]] = {
+            pkey: set(p_nets)
+            for pkey, p_nets in pin_to_nets.items()
+            if len(p_nets) > 1
+        }
+        # Merge explicit physical pin-net conflicts recorded by KiCad .net parser (catches same physical pin across distinct raw nets!)
+        raw_explicit_conflicts = netlist.get("pin_net_conflicts")
+        if isinstance(raw_explicit_conflicts, list):
+            for item in raw_explicit_conflicts:
+                if isinstance(item, dict) and isinstance(item.get("pin"), str) and isinstance(item.get("nets"), list):
+                    c_nets = [str(n).strip() for n in item["nets"] if isinstance(n, str) and n.strip()]
+                    if len(c_nets) > 1:
+                        # Preserve distinct identity tags even if two raw nets happened to share a display string
+                        uniq_nets: list[str] = []
+                        for idx_n, n_lbl in enumerate(c_nets):
+                            uniq_nets.append(n_lbl if n_lbl not in uniq_nets else f"{n_lbl}#{idx_n + 1}")
+                        conflict_by_pin.setdefault(item["pin"].strip().upper(), set()).update(uniq_nets)
+
         pin_net_conflicts = [
             {"pin": pkey, "nets": sorted(p_nets)}
-            for pkey, p_nets in sorted(pin_to_nets.items())
-            if len(p_nets) > 1
+            for pkey, p_nets in sorted(conflict_by_pin.items())
         ]
         if pin_net_conflicts:
             result["has_pin_net_conflict"] = True
@@ -526,6 +625,13 @@ def analyze_circuit(
         scl_pullup_ohms: list[float] = []
         sda_pullup_refs: set[str] = set()
         scl_pullup_refs: set[str] = set()
+        sda_pullup_rail_voltages: set[float] = set()
+        scl_pullup_rail_voltages: set[float] = set()
+        active_pullup_power_nets: set[str] = set()
+        unknown_voltage_pullup_nets: set[str] = set()
+        unpop_sda_candidates: list[tuple[str, list[tuple[str, float | None]]]] = []
+        unpop_scl_candidates: list[tuple[str, list[tuple[str, float | None]]]] = []
+        pullup_rail_conflicts: list[str] = []
         sda_pullup_unknown = False
         scl_pullup_unknown = False
         sda_has_explicit_unpop = False
@@ -539,8 +645,13 @@ def analyze_circuit(
             ctype = str(comp.get("type", "")).lower()
             note = str(comp.get("note", "")).lower()
             raw_populated = comp.get("populated")
-            populated_known = isinstance(raw_populated, bool)
-            populated = raw_populated if populated_known else True
+            has_pop_conflict = bool(comp.get("populated_conflict"))
+            explicit_unknown_pop = has_pop_conflict or ("populated" in comp and raw_populated is None)
+            populated_known = isinstance(raw_populated, bool) and not has_pop_conflict
+            # Preserve existing netlist.json default (`populated` omitted -> True), while explicit KiCad `populated: None`
+            # or `populated_conflict: True` is NEVER treated as populated in I2C/CAN/capacitor calculations!
+            populated = raw_populated if populated_known else (False if explicit_unknown_pop else True)
+            is_definitely_unpopulated = populated_known and (populated is False)
             attached_nets = comp_nets.get(ref_u, set())
 
             if ctype == "sensor" or "bme280" in part.lower() or "bmp280" in part.lower():
@@ -564,15 +675,46 @@ def analyze_circuit(
             if ctype == "resistor" or ref_u.startswith("R"):
                 ohm = parse_resistance_ohm(part)
                 pin_map = comp_pin_nets.get(ref_u, {})
-                pwr_pins = {p for p, ns in pin_map.items() if ns & _PWR_NETS}
+                exact_pin_map = comp_pin_exact_nets.get(ref_u, {})
+                attached_exact_nets = comp_exact_nets.get(ref_u, set())
+                pwr_pins = {p for p, ns in exact_pin_map.items() if any(_is_power_rail_net(n) for n in ns)}
                 sda_pins = {p for p, ns in pin_map.items() if "SDA" in ns}
                 scl_pins = {p for p, ns in pin_map.items() if "SCL" in ns}
-                res_has_pin_conflict = any(len(ns) > 1 for ns in pin_map.values()) or (ref_u in comp_has_pinless)
+                res_has_pin_conflict = (
+                    any(len(ns) > 1 for ns in exact_pin_map.values())
+                    or (ref_u in comp_has_pinless)
+                )
                 # A single discrete 2-terminal resistor can NEVER serve as two independent SDA & SCL pull-up branches
                 shared_single_resistor_i2c = bool(sda_pins) and bool(scl_pins)
-                has_pwr = any(pwr in attached_nets for pwr in _PWR_NETS)
+                branch_pwr_nets = sorted(n for n in attached_exact_nets if _is_power_rail_net(n))
+                has_pwr = bool(branch_pwr_nets)
                 wired_sda = "SDA" in attached_nets and has_pwr
                 wired_scl = "SCL" in attached_nets and has_pwr
+                # Defense-in-depth: for any populated or unknown-populated resistor attached to SDA/SCL,
+                # block authorization if its other pin connects to (a) an ambiguous/unknown power-domain rail
+                # (e.g. `VCC_3V3_5UV`, `VDD_AUX`, `VCC_GND`), OR (b) a non-bus/non-ground net with conflicting/invalid `net_voltages`!
+                # Confirmed-unpopulated (`populated=False`, no conflict) extra resistors are physically OPEN and skipped here.
+                if not is_definitely_unpopulated and ("SDA" in attached_nets or "SCL" in attached_nets):
+                    for other_net in sorted(attached_exact_nets):
+                        if other_net in branch_pwr_nets or _is_bus_signal_net(other_net) or _is_ground_net(other_net):
+                            continue
+                        if is_power_domain_net_name(other_net):
+                            pullup_rail_conflicts.append(
+                                f"電阻 {ref} 連接至電壓未明或有歧義的電源網路 {other_net.strip()}，無法確認上拉供電安全"
+                            )
+                            continue
+                        if net_voltages and (other_net in net_voltages or other_net.strip() in net_voltages):
+                            raw_ov = net_voltages[other_net] if other_net in net_voltages else net_voltages[other_net.strip()]
+                            ov_f, ov_invalid = _safe_rail_voltage_float(raw_ov)
+                            if (
+                                ov_invalid
+                                or ov_f is None
+                                or ov_f <= 0.0
+                                or (result["vcc_explicit"] and voltages_conflict(ov_f, result["vcc_v"]))
+                            ):
+                                pullup_rail_conflicts.append(
+                                    f"電阻 {ref} 連接網路 {other_net.strip()} 的 net_voltages 與網表 vcc_v={result['vcc_v']:g} V 衝突或無效"
+                                )
                 if wired_sda and wired_scl:
                     shared_single_resistor_i2c = True
                     warnings.append(f"電阻 {ref} 同時接於 SDA 與 SCL（單一離散電阻不可充當兩路獨立上拉支路），已封鎖硬體上拉修改授權。")
@@ -606,8 +748,65 @@ def analyze_circuit(
                 if is_i2c_pullup:
                     all_pullup_refs.add(ref_u)
                     result["pullup_ref"] = ref
-                    result["pullup_populated"] = bool(populated)
+                    if not explicit_unknown_pop:
+                        result["pullup_populated"] = bool(populated)
                     result["pullup_source"] = "netlist"
+                    if has_pop_conflict:
+                        warnings.append(f"上拉電阻 {ref} 在網表中存在 Populated／DNP 矛盾，已排除確定阻值並封鎖硬體上拉修改授權。")
+                    # Verify every active (not confirmed-unpopulated) pull-up branch's supply rail voltage against
+                    # netlist vcc_v, net name, & peer branches. Confirmed-unpopulated (`populated=False`, no conflict)
+                    # resistors never trigger false rail conflicts, and only credit `sda/scl_has_explicit_unpop` after
+                    # verifying their supply rail voltage is deterministically compatible with `vcc_v` and peer rails!
+                    unpop_rail_compatible = True
+                    unpop_branch_rails: list[tuple[str, float | None]] = []
+                    if wired_sda or wired_scl:
+                        for pwr_net in branch_pwr_nets:
+                            raw_nv_hit = pwr_net in net_voltages or pwr_net.strip() in net_voltages
+                            branch_v: float | None = None
+                            if raw_nv_hit:
+                                raw_nv_val = net_voltages[pwr_net] if pwr_net in net_voltages else net_voltages[pwr_net.strip()]
+                                nv_f, nv_invalid = _safe_rail_voltage_float(raw_nv_val)
+                                if nv_invalid or nv_f is None or nv_f <= 0.0:
+                                    unpop_rail_compatible = False
+                                    if not is_definitely_unpopulated:
+                                        pullup_rail_conflicts.append(
+                                            f"上拉電阻 {ref} 連接供電軌 {pwr_net.strip()} 的 net_voltages 數值無效或 ≤ 0 V"
+                                        )
+                                    continue
+                                name_v = rail_voltage_from_net_name(pwr_net, None, strict_power_prefix=True)
+                                if name_v is not None and voltages_conflict(name_v, nv_f):
+                                    unpop_rail_compatible = False
+                                    if not is_definitely_unpopulated:
+                                        pullup_rail_conflicts.append(
+                                            f"上拉電阻 {ref} 連接供電軌 {pwr_net.strip()}（名稱 {name_v:g} V）與 net_voltages={nv_f:g} V 矛盾"
+                                        )
+                                branch_v = nv_f
+                            else:
+                                branch_v = rail_voltage_from_net_name(pwr_net, net_voltages, strict_power_prefix=True)
+                            if is_definitely_unpopulated:
+                                unpop_branch_rails.append((pwr_net, branch_v))
+                                if branch_v is not None and (
+                                    branch_v <= 0.0
+                                    or (result["vcc_explicit"] and voltages_conflict(branch_v, result["vcc_v"]))
+                                ):
+                                    unpop_rail_compatible = False
+                                continue
+                            active_pullup_power_nets.add(pwr_net)
+                            if branch_v is None:
+                                unknown_voltage_pullup_nets.add(pwr_net)
+                            else:
+                                if wired_sda:
+                                    sda_pullup_rail_voltages.add(branch_v)
+                                if wired_scl:
+                                    scl_pullup_rail_voltages.add(branch_v)
+                                if branch_v <= 0.0:
+                                    pullup_rail_conflicts.append(
+                                        f"上拉電阻 {ref} 連接供電軌 {pwr_net.strip()} 電壓為 {branch_v:g} V（不可作有效上拉供電）"
+                                    )
+                                elif result["vcc_explicit"] and voltages_conflict(branch_v, result["vcc_v"]):
+                                    pullup_rail_conflicts.append(
+                                        f"上拉電阻 {ref} 連接供電軌 {pwr_net.strip()}（{branch_v:g} V）與網表 vcc_v={result['vcc_v']:g} V 矛盾"
+                                    )
                     if wired_sda:
                         result["has_sda_pullup_net"] = True
                         if not valid_sda_pins or not populated_known:
@@ -618,9 +817,8 @@ def analyze_circuit(
                                 sda_pullup_refs.add(ref_u)
                             else:
                                 sda_pullup_unknown = True
-                        else:
-                            sda_has_explicit_unpop = True
-                            sda_pullup_refs.add(ref_u)
+                        elif unpop_rail_compatible and unpop_branch_rails:
+                            unpop_sda_candidates.append((ref_u, list(unpop_branch_rails)))
                     if wired_scl:
                         result["has_scl_pullup_net"] = True
                         if not valid_scl_pins or not populated_known:
@@ -631,9 +829,8 @@ def analyze_circuit(
                                 scl_pullup_refs.add(ref_u)
                             else:
                                 scl_pullup_unknown = True
-                        else:
-                            scl_has_explicit_unpop = True
-                            scl_pullup_refs.add(ref_u)
+                        elif unpop_rail_compatible and unpop_branch_rails:
+                            unpop_scl_candidates.append((ref_u, list(unpop_branch_rails)))
                     if populated and ohm is not None:
                         result["pullup_ohm"] = ohm
                 if is_can_term:
@@ -651,23 +848,86 @@ def analyze_circuit(
             if ctype in ("mosfet", "nmos", "transistor") or any(k in part.lower() for k in ("irf540", "ao3400", "irlz")):
                 result["mosfet_part"] = part
 
-        # Store exact SDA/SCL pull-up lists and unrounded worst-case sink current for safety-gate math
+        # Credit confirmed-unpopulated pull-up branches ONLY when every attached rail has a verifiable, compatible voltage
+        # (never credit an unverified hierarchical `/Sheet/VDD` or distinct generic rail alongside `3V3` — even if `3V3` is also DNP!)
+        # Also record rails of verified DNP branches that are actually used to complete a line's topology so active
+        # branches on an unverified generic rail (`VDD`) cannot ignore a peer line completed via a different DNP rail (`3V3`).
+        all_unpop_candidate_nets = {
+            pn
+            for _, rails in (*unpop_sda_candidates, *unpop_scl_candidates)
+            for pn, _ in rails
+        }
+
+        def _unpop_branch_verified(rails: list[tuple[str, float | None]]) -> bool:
+            for pn, bv in rails:
+                if bv is not None:
+                    continue
+                if not result["vcc_explicit"] or "/" in pn:
+                    return False
+                if len((active_pullup_power_nets | all_unpop_candidate_nets) - {pn}) > 0:
+                    return False
+            return True
+
+        used_unpop_power_nets: set[str] = set()
+        for u_ref, u_rails in unpop_sda_candidates:
+            if _unpop_branch_verified(u_rails):
+                sda_has_explicit_unpop = True
+                sda_pullup_refs.add(u_ref)
+                if not sda_pullup_ohms:
+                    used_unpop_power_nets.update(pn for pn, _ in u_rails)
+                    sda_pullup_rail_voltages.update(bv for _, bv in u_rails if bv is not None)
+        for u_ref, u_rails in unpop_scl_candidates:
+            if _unpop_branch_verified(u_rails):
+                scl_has_explicit_unpop = True
+                scl_pullup_refs.add(u_ref)
+                if not scl_pullup_ohms:
+                    used_unpop_power_nets.update(pn for pn, _ in u_rails)
+                    scl_pullup_rail_voltages.update(bv for _, bv in u_rails if bv is not None)
+
+        # Store exact SDA/SCL pull-up lists, branch rail voltages, and unrounded worst-case sink current for safety-gate math
         result["sda_pullup_ohms"] = list(sda_pullup_ohms)
         result["scl_pullup_ohms"] = list(scl_pullup_ohms)
-        eq_candidates: list[float] = []
-        for group in (sda_pullup_ohms, scl_pullup_ohms):
+        result["sda_pullup_rail_voltages"] = sorted(sda_pullup_rail_voltages)
+        result["scl_pullup_rail_voltages"] = sorted(scl_pullup_rail_voltages)
+        all_branch_rail_vs = sda_pullup_rail_voltages | scl_pullup_rail_voltages
+        if len(all_branch_rail_vs) > 1 and voltages_conflict(
+            max(all_branch_rail_vs), min(all_branch_rail_vs), tol_v=0.0
+        ):
+            rail_labels = list(dict.fromkeys(f"{round(v, 9):g} V" for v in sorted(all_branch_rail_vs)))
+            rail_list_txt = " / ".join(rail_labels)
+            pullup_rail_conflicts.append(f"I2C 上拉支路跨接不同供電電壓（{rail_list_txt}）")
+        topology_pullup_power_nets = active_pullup_power_nets | used_unpop_power_nets
+        if unknown_voltage_pullup_nets and (
+            len(topology_pullup_power_nets) > 1
+            or any("/" in n for n in unknown_voltage_pullup_nets)
+            or not result["vcc_explicit"]
+        ):
+            unk_txt = ", ".join(sorted(n.strip() for n in unknown_voltage_pullup_nets))
+            pullup_rail_conflicts.append(f"I2C 上拉支路連接至未標明電壓的獨立供電軌（{unk_txt}），無法確認是否與系統供電一致")
+        if pullup_rail_conflicts:
+            dedup_rail_conflicts = list(dict.fromkeys(pullup_rail_conflicts))
+            result["has_pullup_rail_voltage_conflict"] = True
+            result["pullup_rail_voltage_conflicts"] = dedup_rail_conflicts
+            for rc_msg in dedup_rail_conflicts:
+                warnings.append(f"I2C 上拉供電軌電壓衝突（{rc_msg}），已封鎖硬體上拉修改授權。")
+
+        eq_candidates: list[tuple[float, float]] = []
+        for group, rail_vs in ((sda_pullup_ohms, sda_pullup_rail_voltages), (scl_pullup_ohms, scl_pullup_rail_voltages)):
             if group:
                 inv = sum(1.0 / r for r in group if r > 0)
                 if inv > 0:
-                    eq_candidates.append(1.0 / inv)
+                    eq_ohm = 1.0 / inv
+                    eff_v = max([result["vcc_v"], *rail_vs])
+                    eq_candidates.append((eq_ohm, eff_v))
         if eq_candidates:
-            worst_eq_ohm = min(eq_candidates)
-            exact_ma = calc_i2c_sink_current_ma(result["vcc_v"], worst_eq_ohm)
+            worst_eq_ohm = min(eq for eq, _ in eq_candidates)
+            exact_ma = max(calc_i2c_sink_current_ma(eff_v, eq_ohm) for eq_ohm, eff_v in eq_candidates)
             result["pullup_ohm"] = round(worst_eq_ohm, 2)
             result["pullup_sink_ma_exact"] = exact_ma
             result["pullup_sink_ma"] = round(exact_ma, 2)
         elif result["pullup_ohm"] is not None:
-            exact_ma = calc_i2c_sink_current_ma(result["vcc_v"], result["pullup_ohm"])
+            eff_v = max([result["vcc_v"], *all_branch_rail_vs])
+            exact_ma = calc_i2c_sink_current_ma(eff_v, result["pullup_ohm"])
             result["pullup_sink_ma_exact"] = exact_ma
             result["pullup_sink_ma"] = round(exact_ma, 2)
 
@@ -712,6 +972,30 @@ def analyze_circuit(
             result["bom_netlist_conflicts"] = bom_eval["conflicts"]
             for conflict_msg in bom_eval["conflicts"]:
                 warnings.append(f"BOM 與網表衝突（{conflict_msg}），已封鎖硬體上拉修改授權。")
+
+    # KiCad .kicad_sch read-only placed-component/label inventory & conflict detection (NEVER unlocks pull-up math or sets wiring!)
+    sch_info = extract_parsed_kicad_schematics(hardware_files)
+    result["has_kicad_sch"] = sch_info["has_kicad_sch"]
+    result["kicad_sch_source_names"] = list(sch_info["source_names"])
+    result["kicad_sch_component_count"] = int(sch_info["component_count"])
+    result["kicad_sch_net_labels"] = list(sch_info["net_labels"])
+    result["kicad_sch_power_rails"] = list(sch_info["power_rails"])
+    warnings.extend(sch_info["warnings"])
+    if sch_info["has_kicad_sch"]:
+        if netlist is None and not bom_info["has_bom"]:
+            result["source_name"] = sch_info["source_names"][0]
+        if netlist is not None:
+            sch_eval = evaluate_bom_against_netlist(
+                netlist_components=components_for_bom,
+                pullup_refs=all_pullup_refs,
+                bom_info=sch_info,
+                source_label="KiCad 原理圖",
+            )
+            result["kicad_sch_enrichment"] = sch_eval["bom_enrichment"]
+            result["has_kicad_sch_netlist_conflict"] = sch_eval["has_bom_netlist_conflict"]
+            result["kicad_sch_netlist_conflicts"] = sch_eval["conflicts"]
+            for conflict_msg in sch_eval["conflicts"]:
+                warnings.append(f"KiCad 原理圖與網表衝突（{conflict_msg}），已封鎖硬體上拉修改授權。")
 
     # Supplement missing fields from explicit user QA answers (Layer 2 progressive intake)
     # Explicit QA SDO wiring (sdo=gnd / sdo=vdd, including full-width ＝ / ：) takes precedence over netlist default_i2c_addr!

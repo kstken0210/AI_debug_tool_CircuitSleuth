@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Any
 
@@ -23,14 +24,27 @@ from analyzers.circuit_analyzer import (
     normalize_hardware_files,
 )
 from analyzers.code_analyzer import analyze_firmware
-from analyzers.jlc_bom import MAX_BOM_FILES, parse_jlc_bom_csv
+from analyzers.jlc_bom import MAX_BOM_FILES, looks_like_bom_csv, parse_jlc_bom_csv
+from analyzers.kicad_parser import (
+    MAX_KICAD_SCH_FILES,
+    looks_like_kicad_netlist,
+    looks_like_kicad_schematic,
+    parse_kicad_netlist,
+    parse_kicad_schematic,
+)
 from analyzers.measurement_analyzer import (
     analyze_waveform_metrics,
     downsample_waveform,
     parse_waveform_csv,
     refresh_waveform_i2c_badges,
 )
-from analyzers.redactor import redact_json_object, redact_json_text_or_object, redact_sensitive_text
+from analyzers.redactor import (
+    redact_json_object,
+    redact_json_text_or_object,
+    redact_local_paths_and_secrets,
+    redact_sensitive_text,
+    sanitize_upload_filename,
+)
 from analyzers.upload_guard import (
     UploadRejectedError,
     classify_json_hardware_file,
@@ -60,6 +74,26 @@ def _waveform_has_raw_samples(wf: UniversalWaveform) -> bool:
     return bool(len(wf.time_us) >= 4 and wf.channels and len(wf.channels[0].values) == len(wf.time_us))
 
 
+def _has_complete_kicad_net_topology(obj: Any) -> bool:
+    """Require BOTH valid components AND valid pinned nets on compiled KiCad .net payloads (post-redaction guard)."""
+    if not isinstance(obj, dict):
+        return False
+    comps = obj.get("components")
+    nets = obj.get("nets")
+    has_comp = isinstance(comps, list) and any(
+        isinstance(c, dict) and isinstance(c.get("ref"), str) and bool(c["ref"].strip())
+        for c in comps
+    )
+    has_net = isinstance(nets, dict) and any(
+        isinstance(net_name, str)
+        and bool(net_name.strip())
+        and isinstance(pins, list)
+        and any(isinstance(p, str) and bool(p.strip()) for p in pins)
+        for net_name, pins in nets.items()
+    )
+    return has_comp and has_net
+
+
 def _decode_strict_json_object(raw: dict[str, Any] | str) -> dict[str, Any]:
     """Decode a JSON object or BOM-stripped JSON string strictly into a dict for post-decode checks."""
     if isinstance(raw, dict):
@@ -75,17 +109,31 @@ def _decode_strict_json_object(raw: dict[str, Any] | str) -> dict[str, Any]:
     raise ValueError("JSON netlist payload must be a JSON object")
 
 
+def _hw_file_identity(raw_name: str) -> str:
+    """Compute a deterministic, exact server-side file identity from the raw uploaded filename BEFORE any normalization."""
+    return hashlib.sha256((raw_name or "").encode("utf-8")).hexdigest()
+
+
+def _hw_merge_key(item: dict[str, Any]) -> tuple[str, str]:
+    """Key hardware_files by (kind, file_identity) so shortened/redacted display names can NEVER collide two distinct files."""
+    kind_l = str(item.get("kind", "")).strip().lower()
+    fid = item.get("file_identity")
+    if isinstance(fid, str) and fid:
+        return (kind_l, fid)
+    return (kind_l, _hw_file_identity(str(item.get("name", ""))))
+
+
 def _merge_hardware_files(
     existing: list[dict[str, Any]],
     incoming: list[dict[str, Any]] | None,
 ) -> tuple[list[dict[str, Any]], list[str], dict[tuple[str, str], str]]:
-    """Merge hardware_files sequentially by (kind, name) with strict non-downgrade safety precedence & BOM file cap.
+    """Merge hardware_files sequentially by (kind, file_identity) with strict non-downgrade safety precedence & BOM/sch caps.
 
-    1. Incoming unparsed/unsupported files NEVER overwrite an existing parsed entry of the same (kind, name).
-    2. Lower-trust JSON BOM (`json_hardware_file`) NEVER overwrites an existing verified multipart BOM
-       (`multipart_upload`), so a safety conflict on a verified BOM cannot be cleared by a truncated/JSON BOM.
-    3. Distinct valid BOM files are capped at MAX_BOM_FILES at intake (extra BOMs stay unparsed, never silently parsed+dropped).
-    4. Uploading a BOM never wipes an existing netlist.json and vice versa.
+    1. Incoming unparsed/unsupported files NEVER overwrite an existing parsed entry of the same (kind, file_identity).
+    2. Lower-trust JSON BOM/schematic (`json_hardware_file`) NEVER overwrites an existing verified multipart entry
+       (`multipart_upload`), so a safety conflict on a verified file cannot be cleared by a truncated/JSON upload.
+    3. Distinct valid BOM/schematic files are capped at MAX_BOM_FILES / MAX_KICAD_SCH_FILES at intake.
+    4. Distinct raw filenames NEVER collide even if a second upload's raw name matches an earlier truncated display name!
     """
     if incoming is None:
         return list(existing), [], {}
@@ -94,7 +142,7 @@ def _merge_hardware_files(
     merge_warnings: list[str] = []
     status_overrides: dict[tuple[str, str], str] = {}
     index_by_key: dict[tuple[str, str], int] = {
-        (str(item.get("kind", "")).strip().lower(), str(item.get("name", "")).strip().lower()): idx
+        _hw_merge_key(item): idx
         for idx, item in enumerate(merged)
     }
 
@@ -105,18 +153,25 @@ def _merge_hardware_files(
             if str(item.get("kind", "")).strip().lower() == "bom" and item.get("parse_status") == "parsed"
         )
 
+    def _parsed_kicad_sch_count() -> int:
+        return sum(
+            1
+            for item in merged
+            if str(item.get("kind", "")).strip().lower() == "kicad_sch" and item.get("parse_status") == "parsed"
+        )
+
     for inc in incoming:
-        key = (str(inc.get("kind", "")).strip().lower(), str(inc.get("name", "")).strip().lower())
+        key = _hw_merge_key(inc)
         existing_pos = index_by_key.get(key)
         existing_is_parsed = existing_pos is not None and merged[existing_pos].get("parse_status") == "parsed"
 
-        # A newly validated JSON netlist (even with a different filename or kind='schematic' .json)
-        # becomes the single active parsed netlist while keeping all BOMs and invalid-upload protections intact!
+        # A newly validated netlist (netlist.json or KiCad .net) becomes the single active parsed netlist
+        # while keeping all BOMs, KiCad schematics, and invalid-upload protections intact!
         if is_parsed_netlist_entry(inc):
             merged = [item for item in merged if not is_parsed_netlist_entry(item)]
             merged.append(dict(inc))
             index_by_key = {
-                (str(item.get("kind", "")).strip().lower(), str(item.get("name", "")).strip().lower()): idx
+                _hw_merge_key(item): idx
                 for idx, item in enumerate(merged)
             }
             continue
@@ -126,6 +181,22 @@ def _merge_hardware_files(
         if key[0] == "bom" and inc.get("parse_status") == "parsed" and not existing_is_parsed:
             if _parsed_bom_count() >= MAX_BOM_FILES:
                 msg = f"BOM 檔案數量已達上限（{MAX_BOM_FILES} 份），額外檔案 {inc.get('name')} 已標記為 unparsed 並拒絕靜默納管。"
+                merge_warnings.append(msg)
+                status_overrides[key] = msg
+                capped_entry = dict(inc)
+                capped_entry["parse_status"] = "unparsed"
+                capped_entry["content"] = None
+                if existing_pos is not None:
+                    merged[existing_pos] = capped_entry
+                else:
+                    index_by_key[key] = len(merged)
+                    merged.append(capped_entry)
+                continue
+
+        # Enforce MAX_KICAD_SCH_FILES on parsed KiCad schematics identically to MAX_BOM_FILES
+        if key[0] == "kicad_sch" and inc.get("parse_status") == "parsed" and not existing_is_parsed:
+            if _parsed_kicad_sch_count() >= MAX_KICAD_SCH_FILES:
+                msg = f"KiCad 原理圖檔案數量已達上限（{MAX_KICAD_SCH_FILES} 份），額外檔案 {inc.get('name')} 已標記為 unparsed 並拒絕靜默納管。"
                 merge_warnings.append(msg)
                 status_overrides[key] = msg
                 capped_entry = dict(inc)
@@ -149,12 +220,13 @@ def _merge_hardware_files(
                 continue
             if (
                 prev_parsed
-                and str(prev.get("kind", "")).lower() == "bom"
+                and str(prev.get("kind", "")).lower() in ("bom", "kicad_sch")
                 and prev.get("provenance") == "multipart_upload"
                 and inc.get("provenance") != "multipart_upload"
             ):
+                label = "BOM" if str(prev.get("kind", "")).lower() == "bom" else "KiCad 原理圖"
                 merge_warnings.append(
-                    f"已保留先前經 multipart 驗證的 BOM {prev.get('name')}（JSON BOM 僅供參考，不得覆蓋已驗證 multipart BOM）。"
+                    f"已保留先前經 multipart 驗證的{label} {prev.get('name')}（JSON 上傳僅供參考，不得覆蓋已驗證 multipart 檔案）。"
                 )
                 continue
             merged[existing_pos] = dict(inc)
@@ -187,13 +259,17 @@ def _derive_project_waveform_context(
     return float(circuit_info.get("vcc_v") or 3.3), spec_limit_ns, fw_info["domain"]
 
 
-async def _parse_evidence_payload(request: Request) -> EvidenceUpdateRequest:
-    """Accept BOTH application/json (frontend apiClient) and multipart/form-data (CSV/netlist file uploads)."""
+async def _parse_evidence_payload(request: Request) -> tuple[EvidenceUpdateRequest, list[str]]:
+    """Accept BOTH application/json (frontend apiClient) and multipart/form-data (CSV/netlist file uploads).
+
+    Returns (validated_payload, server_side_hw_file_identities_aligned_with_hardware_files).
+    """
     content_type = (request.headers.get("content-type") or "").lower()
     if "multipart/form-data" in content_type:
         form = await request.form()
         data: dict[str, Any] = {}
         hw_files: list[dict[str, Any]] = []
+        hw_identities: list[str] = []
 
         for key in ("qa_answers", "manual_measurements", "netlist_json", "waveform_summary", "hotspot_map", "confirmed_hotspots"):
             raw_field = form.get(key)
@@ -209,7 +285,7 @@ async def _parse_evidence_payload(request: Request) -> EvidenceUpdateRequest:
 
         wf_name_field = form.get("waveform_filename")
         if isinstance(wf_name_field, str) and wf_name_field.strip():
-            data["waveform_filename"] = wf_name_field.strip()
+            data["waveform_filename"] = sanitize_upload_filename(wf_name_field.strip(), fallback="waveform.csv")
 
         # Raw multipart file uploads MUST pass UploadFile byte validation BEFORE text decoding
         for raw_wf_key in ("waveform_file", "waveform_csv"):
@@ -231,12 +307,13 @@ async def _parse_evidence_payload(request: Request) -> EvidenceUpdateRequest:
             raw_bytes = await wf_field.read(MAX_UPLOAD_BYTES + 1)
             if len(raw_bytes) > MAX_UPLOAD_BYTES:
                 raise HTTPException(status_code=413, detail="Uploaded waveform CSV exceeds 2 MB limit")
-            fname = getattr(wf_field, "filename", None) or "waveform.csv"
+            raw_wf_fname = getattr(wf_field, "filename", None) or "waveform.csv"
+            fname = sanitize_upload_filename(raw_wf_fname, fallback="waveform.csv")
             mime = getattr(wf_field, "content_type", None) or ""
             try:
                 decoded_csv = validate_raw_multipart_upload(
                     raw_bytes,
-                    filename=fname,
+                    filename=raw_wf_fname,
                     content_type=mime,
                     field_kind="waveform",
                 )
@@ -245,51 +322,91 @@ async def _parse_evidence_payload(request: Request) -> EvidenceUpdateRequest:
             data["waveform_csv"] = decoded_csv
             data["waveform_filename"] = fname
 
-        # Handle uploaded netlist.json / hardware files (byte-validated BEFORE text decode; never errors='replace')
-        for raw_nl_key in ("netlist_file", "hardware_file"):
-            raw_nl_val = form.get(raw_nl_key)
-            if raw_nl_val is not None and not hasattr(raw_nl_val, "read"):
+        # Handle uploaded netlist (.json / KiCad .net) and hardware/schematic (.kicad_sch / BOM .csv) files
+        # Each distinct field (netlist_file, hardware_file, schematic_file) is validated independently so one multipart request can carry both .net and .kicad_sch!
+        for raw_hw_key in ("netlist_file", "hardware_file", "schematic_file"):
+            raw_hw_vals = form.getlist(raw_hw_key)
+            if len(raw_hw_vals) > 1:
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        "code": "DUPLICATE_HARDWARE_FILE_FIELD",
+                        "parse_status": "unparsed",
+                        "filename": "netlist.json" if raw_hw_key == "netlist_file" else "board.kicad_sch",
+                        "reason": f"單次 multipart 請求不允許重複的 {raw_hw_key} 欄位。",
+                        "supported_formats": [
+                            "KiCad S-Expression 網表 (.net)",
+                            "KiCad 6+ 原理圖 (.kicad_sch)",
+                            "結構化網表 JSON (netlist.json)",
+                        ],
+                        "follow_up_question": f"請每次上傳單一 {raw_hw_key} 欄位。",
+                    },
+                )
+            if not raw_hw_vals:
+                continue
+            hw_field = raw_hw_vals[0]
+            if not hasattr(hw_field, "read"):
                 raise HTTPException(
                     status_code=422,
                     detail={
                         "code": "RAW_FILE_MUST_BE_MULTIPART_UPLOAD",
                         "parse_status": "unparsed",
-                        "filename": "netlist.json",
-                        "reason": f"multipart {raw_nl_key} 欄位必須以原始檔案上傳以便解碼前驗證位元組。",
-                        "supported_formats": ["結構化網表 JSON (netlist.json) multipart UploadFile"],
-                        "follow_up_question": "請以 multipart 檔案欄位上傳原始 UTF-8 netlist.json。",
+                        "filename": "netlist.json" if raw_hw_key == "netlist_file" else "board.kicad_sch",
+                        "reason": f"multipart {raw_hw_key} 欄位必須以原始檔案上傳以便解碼前驗證位元組。",
+                        "supported_formats": [
+                            "KiCad S-Expression 網表 (.net)",
+                            "KiCad 6+ 原理圖 (.kicad_sch)",
+                            "結構化網表 JSON (netlist.json) multipart UploadFile",
+                        ],
+                        "follow_up_question": "請以 multipart 檔案欄位上傳原始 UTF-8 KiCad .net／.kicad_sch 或 netlist.json。",
                     },
                 )
-        nl_field = form.get("netlist_file") or form.get("hardware_file")
-        if nl_field is not None and hasattr(nl_field, "read"):
-            raw_bytes = await nl_field.read(MAX_UPLOAD_BYTES + 1)
+            raw_bytes = await hw_field.read(MAX_UPLOAD_BYTES + 1)
             if len(raw_bytes) > MAX_UPLOAD_BYTES:
                 raise HTTPException(status_code=413, detail="Uploaded hardware file exceeds 2 MB limit")
-            fname = getattr(nl_field, "filename", None) or "netlist.json"
-            mime = (getattr(nl_field, "content_type", None) or "").lower()
+            default_fname = "board.kicad_sch" if raw_hw_key == "schematic_file" else "netlist.json"
+            raw_fname = getattr(hw_field, "filename", None) or default_fname
+            fname = sanitize_upload_filename(raw_fname, fallback=default_fname)
+            mime = (getattr(hw_field, "content_type", None) or "").lower()
             try:
                 text = validate_raw_multipart_upload(
                     raw_bytes,
-                    filename=fname,
+                    filename=raw_fname,
                     content_type=mime,
                     field_kind="hardware",
                 )
             except UploadRejectedError as err:
                 raise HTTPException(status_code=err.status_code, detail=err.to_http_detail()) from err
-            is_json_upload = (
-                form.get("netlist_file") is not None
-                or fname.lower().endswith(".json")
-                or "json" in mime
-            )
+
+            fname_l = raw_fname.strip().lower()
+            # Explicit extension & explicit schematic_file field ALWAYS win over content sniffing!
+            if raw_hw_key == "schematic_file" or fname_l.endswith(".kicad_sch"):
+                mp_kind, mp_status = "kicad_sch", "parsed"
+            elif fname_l.endswith(".net"):
+                mp_kind, mp_status = "netlist", "parsed"
+            elif fname_l.endswith(".json"):
+                mp_kind, mp_status = "netlist", "parsed"
+            elif fname_l.endswith(".csv"):
+                mp_kind, mp_status = ("bom", "parsed") if looks_like_bom_csv(text) else ("schematic", "unparsed")
+            elif looks_like_kicad_netlist(text):
+                mp_kind, mp_status = "netlist", "parsed"
+            elif looks_like_kicad_schematic(text):
+                mp_kind, mp_status = "kicad_sch", "parsed"
+            elif raw_hw_key == "netlist_file" or "json" in mime:
+                mp_kind, mp_status = "netlist", "parsed"
+            else:
+                mp_kind, mp_status = "schematic", "unparsed"
+
             hw_files.append(
                 {
                     "name": fname,
-                    "kind": "netlist" if is_json_upload else "schematic",
+                    "kind": mp_kind,
                     "content": text,
-                    "parse_status": "parsed" if is_json_upload else "unparsed",
+                    "parse_status": mp_status,
                     "provenance": "multipart_upload",
                 }
             )
+            hw_identities.append(_hw_file_identity(raw_fname))
 
         # Handle uploaded JLCPCB / EasyEDA BOM CSV (strict UploadFile, reject duplicates & plain-text)
         bom_fields = form.getlist("bom_file")
@@ -322,12 +439,13 @@ async def _parse_evidence_payload(request: Request) -> EvidenceUpdateRequest:
             raw_bom_bytes = await bom_field.read(MAX_UPLOAD_BYTES + 1)
             if len(raw_bom_bytes) > MAX_UPLOAD_BYTES:
                 raise HTTPException(status_code=413, detail="Uploaded BOM CSV exceeds 2 MB limit")
-            bom_fname = getattr(bom_field, "filename", None) or "bom.csv"
+            bom_raw_fname = getattr(bom_field, "filename", None) or "bom.csv"
+            bom_fname = sanitize_upload_filename(bom_raw_fname, fallback="bom.csv")
             bom_mime = (getattr(bom_field, "content_type", None) or "").lower()
             try:
                 bom_text = validate_raw_multipart_upload(
                     raw_bom_bytes,
-                    filename=bom_fname,
+                    filename=bom_raw_fname,
                     content_type=bom_mime,
                     field_kind="bom",
                 )
@@ -342,14 +460,16 @@ async def _parse_evidence_payload(request: Request) -> EvidenceUpdateRequest:
                     "provenance": "multipart_upload",
                 }
             )
+            hw_identities.append(_hw_file_identity(bom_raw_fname))
 
         if hw_files:
             data["hardware_files"] = hw_files
 
         try:
-            return EvidenceUpdateRequest.model_validate(data)
+            return EvidenceUpdateRequest.model_validate(data), hw_identities
         except ValidationError as exc:
-            raise HTTPException(status_code=422, detail=exc.errors()) from exc
+            # Never reflect raw over-length paths/tokens via Pydantic `input` field in HTTP 422 details!
+            raise HTTPException(status_code=422, detail=exc.errors(include_input=False)) from exc
 
     try:
         raw_body = await request.json()
@@ -358,9 +478,10 @@ async def _parse_evidence_payload(request: Request) -> EvidenceUpdateRequest:
     try:
         parsed_req = EvidenceUpdateRequest.model_validate(raw_body)
     except ValidationError as exc:
-        raise HTTPException(status_code=422, detail=exc.errors()) from exc
+        raise HTTPException(status_code=422, detail=exc.errors(include_input=False)) from exc
     # Security invariant: NEVER trust client-declared provenance on JSON requests!
     # Only genuine multipart UploadFile fields parsed above receive server-assigned "multipart_upload".
+    json_hw_identities = [_hw_file_identity(hf.name) for hf in parsed_req.hardware_files]
     if parsed_req.hardware_files:
         parsed_req = parsed_req.model_copy(
             update={
@@ -370,7 +491,7 @@ async def _parse_evidence_payload(request: Request) -> EvidenceUpdateRequest:
                 ]
             }
         )
-    return parsed_req
+    return parsed_req, json_hw_identities
 
 
 def build_projects_router(store: ProjectStore) -> APIRouter:
@@ -436,7 +557,7 @@ def build_projects_router(store: ProjectStore) -> APIRouter:
     @router.post("/{project_id}/evidence")
     async def append_evidence(project_id: str, request: Request) -> dict[str, Any]:
         """Layer 2 / 3 progressive evidence patch (atomic locked merge; supports JSON and multipart/form-data)."""
-        payload = await _parse_evidence_payload(request)
+        payload, hw_identities = await _parse_evidence_payload(request)
 
         # Validate JSON waveform inputs & nested lossy/NUL characters before parsing
         try:
@@ -448,13 +569,22 @@ def build_projects_router(store: ProjectStore) -> APIRouter:
         except UploadRejectedError as err:
             raise HTTPException(status_code=err.status_code, detail=err.to_http_detail()) from err
 
-        if payload.waveform_summary is not None and contains_lossy_or_nul(payload.waveform_summary.model_dump()):
+        safe_wf_filename = sanitize_upload_filename(payload.waveform_filename, fallback="waveform.csv")
+        sanitized_wf_summary = (
+            payload.waveform_summary.model_copy(
+                update={"filename": sanitize_upload_filename(payload.waveform_summary.filename, fallback="waveform.csv")}
+            )
+            if payload.waveform_summary is not None
+            else None
+        )
+
+        if sanitized_wf_summary is not None and contains_lossy_or_nul(sanitized_wf_summary.model_dump()):
             raise HTTPException(
                 status_code=422,
                 detail={
                     "code": "UNPARSABLE_UPLOAD_ENCODING",
                     "parse_status": "unparsed",
-                    "filename": payload.waveform_summary.filename,
+                    "filename": sanitized_wf_summary.filename,
                     "reason": "waveform_summary 含 NUL 或 U+FFFD 取代字元，已拒絕分析。",
                     "supported_formats": ["3 欄類比示波器 CSV (.csv)"],
                     "follow_up_question": "請以 multipart 上傳有效 UTF-8 類比示波器 CSV。",
@@ -473,32 +603,165 @@ def build_projects_router(store: ProjectStore) -> APIRouter:
         if payload.hardware_files:
             incoming_hw = []
             seen_fq_ids: set[str] = set()
-            for hf in payload.hardware_files:
+            existing_sch_ids: set[str] = set()
+            try:
+                existing_snap = store.get(project_id)
+                existing_sch_ids = {
+                    _hw_merge_key(item)[1]
+                    for item in existing_snap.get("hardware_files", [])
+                    if isinstance(item, dict)
+                    and str(item.get("kind", "")).strip().lower() == "kicad_sch"
+                    and item.get("parse_status") == "parsed"
+                }
+            except KeyError:
+                existing_sch_ids = set()
+            parsed_sch_ids_live = set(existing_sch_ids)
+            sch_parse_calls = 0
+            hw_status_merge_keys: list[tuple[str, str]] = []
+            for hf_idx, hf in enumerate(payload.hardware_files):
+                file_id = hw_identities[hf_idx] if hf_idx < len(hw_identities) else _hw_file_identity(hf.name)
                 classified = classify_json_hardware_file(hf)
+                safe_hf_name = classified["name"]
                 eff_kind = classified["kind"]
                 p_status = classified["parse_status"]
                 prov = hf.provenance or "json_hardware_file"
                 clean_content: str | None = None
                 status_msg = classified["warning"] or ("結構化網表已驗證" if p_status == "parsed" else "未解析（無內容）")
-                if classified.get("allow_bom_parse") and hf.content is not None:
-                    parsed_bom = parse_jlc_bom_csv(hf.content, filename=hf.name, provenance=prov)
-                    hw_format_warns.extend(parsed_bom["warnings"])
-                    if parsed_bom["valid"]:
-                        red_bom = redact_sensitive_text(hf.content)
-                        clean_content = red_bom.text
-                        hw_red_warns.extend(red_bom.warnings)
-                        p_status = "parsed"
-                        status_msg = f"嘉立創／EasyEDA BOM CSV 已驗證（{parsed_bom['designator_count']} 個位號）"
-                    else:
+                if classified.get("allow_kicad_net_parse") and hf.content is not None:
+                    parsed_knet = parse_kicad_netlist(hf.content, filename=safe_hf_name)
+                    knet_obj = parsed_knet.get("netlist")
+                    knet_warns = [redact_local_paths_and_secrets(w).text for w in parsed_knet.get("warnings", [])]
+                    cleaned_obj: Any = None
+                    rwarns: list[str] = []
+                    if parsed_knet.get("valid") and isinstance(knet_obj, dict) and not contains_lossy_or_nul(knet_obj):
+                        cleaned_obj, _, rwarns = redact_json_object(knet_obj)
+                    if (
+                        not parsed_knet.get("valid")
+                        or not isinstance(cleaned_obj, dict)
+                        or contains_lossy_or_nul(cleaned_obj)
+                        or not _has_complete_kicad_net_topology(cleaned_obj)
+                    ):
+                        fail_reason = knet_warns[0] if knet_warns else f"KiCad 網表 {safe_hf_name} 缺少有效 components 或 nets 拓撲，已標記為 unparsed。"
+                        if prov == "multipart_upload":
+                            raise HTTPException(
+                                status_code=422,
+                                detail={
+                                    "code": "UNPARSABLE_KICAD_NETLIST",
+                                    "parse_status": "unparsed",
+                                    "filename": safe_hf_name,
+                                    "reason": redact_local_paths_and_secrets(fail_reason).text,
+                                    "supported_formats": ["KiCad S-Expression 網表 (.net)", "結構化網表 JSON (netlist.json)"],
+                                    "follow_up_question": "請確認於 KiCad Eeschema 透過 File -> Export -> Netlist 匯出完整 .net（含元件與連線網路），或改傳結構化 netlist.json。",
+                                },
+                            )
                         p_status = "unparsed"
                         clean_content = None
-                        status_msg = parsed_bom["warnings"][0] if parsed_bom["warnings"] else f"BOM 檔案 {hf.name} 無法解析。"
+                        status_msg = fail_reason
+                        hw_format_warns.append(fail_reason)
                         if "q_upload_hw_format" not in seen_fq_ids:
                             seen_fq_ids.add("q_upload_hw_format")
                             hw_follow_ups.append(
                                 FollowUpQuestion(
                                     id="q_upload_hw_format",
-                                    question=f"BOM 檔案 {hf.name} 格式或表頭無法安全解析，請於嘉立創 EDA 重新匯出含 Designator 與 Comment/Value 欄位的 UTF-8 BOM CSV。",
+                                    question=f"KiCad 網表 {safe_hf_name} 缺少有效元件或網路連線，請重新從 KiCad 匯出完整 .net 網表或改傳 netlist.json。",
+                                    why_needed="未含有效拓撲的網表不能支持電氣規則判定（維持 PENDING）。",
+                                    suggested_options=["重新於 KiCad 匯出 .net 網表", "上傳結構化 netlist.json", "於問答區填寫 SDO 與上拉阻值"],
+                                    target_layer=2,
+                                ).model_dump()
+                            )
+                    else:
+                        hw_format_warns.extend(knet_warns)
+                        clean_content = json.dumps(cleaned_obj, ensure_ascii=False)
+                        hw_red_warns.extend(rwarns)
+                        p_status = "parsed"
+                        eff_kind = "netlist"
+                        status_msg = (
+                            f"KiCad 網表 .net 已驗證（{parsed_knet.get('components_count', 0)} 個元件、"
+                            f"{parsed_knet.get('nets_count', 0)} 條網路）"
+                        )
+                elif classified.get("allow_kicad_sch_parse") and hf.content is not None:
+                    # Enforce BOTH per-request parse call quota AND cumulative storage cap BEFORE invoking parse_kicad_schematic!
+                    over_parse_quota = sch_parse_calls >= MAX_KICAD_SCH_FILES
+                    over_storage_cap = file_id not in parsed_sch_ids_live and len(parsed_sch_ids_live) >= MAX_KICAD_SCH_FILES
+                    if over_parse_quota or over_storage_cap:
+                        p_status = "unparsed"
+                        clean_content = None
+                        status_msg = f"KiCad 原理圖檔案數量／單次解析次數已達上限（{MAX_KICAD_SCH_FILES} 份），額外檔案 {safe_hf_name} 已在解析前標記為 unparsed。"
+                        hw_format_warns.append(status_msg)
+                    else:
+                        sch_parse_calls += 1
+                        parsed_ksch = parse_kicad_schematic(hf.content, filename=safe_hf_name, provenance=prov)
+                        ksch_warns = [redact_local_paths_and_secrets(w).text for w in parsed_ksch.get("warnings", [])]
+                        if not parsed_ksch.get("valid") or contains_lossy_or_nul(parsed_ksch):
+                            fail_reason = ksch_warns[0] if ksch_warns else f"KiCad 原理圖 {safe_hf_name} 未包含有效已編號元件，已標記為 unparsed。"
+                            if prov == "multipart_upload":
+                                raise HTTPException(
+                                    status_code=422,
+                                    detail={
+                                        "code": "UNPARSABLE_KICAD_SCHEMATIC",
+                                        "parse_status": "unparsed",
+                                        "filename": safe_hf_name,
+                                        "reason": redact_local_paths_and_secrets(fail_reason).text,
+                                        "supported_formats": ["KiCad 6+ 原理圖 (.kicad_sch)", "KiCad S-Expression 網表 (.net)"],
+                                        "follow_up_question": "請確認上傳有效的 KiCad 6+ .kicad_sch（已完成元件編號 Annotate），或於 KiCad 匯出 .net 網表取得完整連線拓撲。",
+                                    },
+                                )
+                            p_status = "unparsed"
+                            clean_content = None
+                            status_msg = fail_reason
+                            hw_format_warns.append(fail_reason)
+                            if "q_upload_hw_format" not in seen_fq_ids:
+                                seen_fq_ids.add("q_upload_hw_format")
+                                hw_follow_ups.append(
+                                    FollowUpQuestion(
+                                        id="q_upload_hw_format",
+                                        question=f"KiCad 原理圖 {safe_hf_name} 未含有效已編號元件，請上傳完整 KiCad 6+ .kicad_sch 或匯出 .net 網表。",
+                                        why_needed="空白或未完成編號的原理圖無法提供可靠元件清單（物理判定維持 PENDING）。",
+                                        suggested_options=["重新上傳已編號的 .kicad_sch", "於 KiCad 匯出 .net 網表", "上傳結構化 netlist.json"],
+                                        target_layer=2,
+                                    ).model_dump()
+                                )
+                        else:
+                            parsed_sch_ids_live.add(file_id)
+                            hw_format_warns.extend(ksch_warns)
+                            canonical_sch = {
+                                "source_format": "kicad_sch",
+                                "source_name": safe_hf_name,
+                                "entries": parsed_ksch["entries"],
+                                "designator_count": parsed_ksch["designator_count"],
+                                "power_rails": parsed_ksch["power_rails"],
+                                "net_labels": parsed_ksch["net_labels"],
+                                "duplicate_conflicts": parsed_ksch["duplicate_conflicts"],
+                                "warnings": ksch_warns,
+                            }
+                            cleaned_sch, _, rwarns = redact_json_object(canonical_sch)
+                            clean_content = json.dumps(cleaned_sch, ensure_ascii=False)
+                            hw_red_warns.extend(rwarns)
+                            p_status = "parsed"
+                            eff_kind = "kicad_sch"
+                            status_msg = (
+                                f"KiCad 原理圖已驗證（{parsed_ksch['designator_count']} 個元件、"
+                                f"{len(parsed_ksch['net_labels'])} 個網路標籤；不含腳位對網路連線拓撲，建議另匯出 .net）"
+                            )
+                elif classified.get("allow_bom_parse") and hf.content is not None:
+                    parsed_bom = parse_jlc_bom_csv(hf.content, filename=safe_hf_name, provenance=prov)
+                    hw_format_warns.extend([redact_local_paths_and_secrets(w).text for w in parsed_bom["warnings"]])
+                    if parsed_bom["valid"]:
+                        red_bom = redact_sensitive_text(hf.content)
+                        clean_content = red_bom.text
+                        hw_red_warns.extend(red_bom.warnings)
+                        p_status = "parsed"
+                        status_msg = f"嘉立創／EasyEDA／KiCad BOM CSV 已驗證（{parsed_bom['designator_count']} 個位號）"
+                    else:
+                        p_status = "unparsed"
+                        clean_content = None
+                        status_msg = parsed_bom["warnings"][0] if parsed_bom["warnings"] else f"BOM 檔案 {safe_hf_name} 無法解析。"
+                        if "q_upload_hw_format" not in seen_fq_ids:
+                            seen_fq_ids.add("q_upload_hw_format")
+                            hw_follow_ups.append(
+                                FollowUpQuestion(
+                                    id="q_upload_hw_format",
+                                    question=f"BOM 檔案 {safe_hf_name} 格式或表頭無法安全解析，請於嘉立創 EDA 重新匯出含 Designator 與 Comment/Value 欄位的 UTF-8 BOM CSV。",
                                     why_needed="避免缺表頭或超限 CSV 產生誤導性的元件比對（維持 PENDING）。",
                                     suggested_options=["重新匯出嘉立創 BOM CSV", "上傳結構化 netlist.json"],
                                     target_layer=2,
@@ -509,18 +772,18 @@ def build_projects_router(store: ProjectStore) -> APIRouter:
                     try:
                         raw_parsed_obj = _decode_strict_json_object(hf.content)
                     except ValueError as exc:
-                        raise HTTPException(status_code=422, detail=f"Invalid JSON hardware file '{hf.name}': {exc}") from exc
+                        raise HTTPException(status_code=422, detail=f"Invalid JSON hardware file '{safe_hf_name}': {exc}") from exc
                     if contains_lossy_or_nul(raw_parsed_obj):
                         p_status = "unparsed"
                         clean_content = None
-                        status_msg = f"硬體檔 {hf.name} 解碼後含 NUL 或 U+FFFD 取代字元，已標記為 unparsed 且未納入電路分析。"
+                        status_msg = f"硬體檔 {safe_hf_name} 解碼後含 NUL 或 U+FFFD 取代字元，已標記為 unparsed 且未納入電路分析。"
                         hw_format_warns.append(status_msg)
                         if "q_upload_hw_format" not in seen_fq_ids:
                             seen_fq_ids.add("q_upload_hw_format")
                             hw_follow_ups.append(
                                 FollowUpQuestion(
                                     id="q_upload_hw_format",
-                                    question=f"檔案 {hf.name} 解碼後含異常取代字元，請重新上傳有效 UTF-8 結構化 netlist.json。",
+                                    question=f"檔案 {safe_hf_name} 解碼後含異常取代字元，請重新上傳有效 UTF-8 結構化 netlist.json。",
                                     why_needed="避免有損解碼或跳脫 NUL／U+FFFD 字元產生錯誤的網表與電氣結論（維持 PENDING）。",
                                     suggested_options=["重新上傳有效 netlist.json", "於問答區填寫 SDO 與上拉阻值"],
                                     target_layer=2,
@@ -530,14 +793,14 @@ def build_projects_router(store: ProjectStore) -> APIRouter:
                         # Valid JSON lacking valid components/nets topology MUST stay unparsed and never elevate Layer 2
                         p_status = "unparsed"
                         clean_content = None
-                        status_msg = f"硬體檔 {hf.name} 缺少有效 components 或 nets 拓撲，已標記為 unparsed。"
+                        status_msg = f"硬體檔 {safe_hf_name} 缺少有效 components 或 nets 拓撲，已標記為 unparsed。"
                         hw_format_warns.append(status_msg)
                         if "q_upload_hw_format" not in seen_fq_ids:
                             seen_fq_ids.add("q_upload_hw_format")
                             hw_follow_ups.append(
                                 FollowUpQuestion(
                                     id="q_upload_hw_format",
-                                    question=f"檔案 {hf.name} 缺少 components／nets 拓撲，請上傳完整 netlist.json 或於問答區補充接線。",
+                                    question=f"檔案 {safe_hf_name} 缺少 components／nets 拓撲，請上傳完整 netlist.json 或於問答區補充接線。",
                                     why_needed="未含有效拓撲的 JSON 不能支持電氣規則判定（維持 PENDING）。",
                                     suggested_options=["上傳完整 netlist.json", "於問答區填寫 SDO 與上拉阻值"],
                                     target_layer=2,
@@ -548,27 +811,50 @@ def build_projects_router(store: ProjectStore) -> APIRouter:
                         clean_content = json.dumps(cleaned_obj, ensure_ascii=False)
                         hw_red_warns.extend(rwarns)
                 else:
+                    # Reject empty/whitespace-only multipart KiCad .net / .kicad_sch uploads consistently with HTTP 422!
+                    if prov == "multipart_upload" and (
+                        hf.name.lower().endswith((".net", ".kicad_sch")) or eff_kind == "kicad_sch"
+                    ):
+                        is_sch_empty = hf.name.lower().endswith(".kicad_sch") or eff_kind == "kicad_sch"
+                        raise HTTPException(
+                            status_code=422,
+                            detail={
+                                "code": "UNPARSABLE_KICAD_SCHEMATIC" if is_sch_empty else "UNPARSABLE_KICAD_NETLIST",
+                                "parse_status": "unparsed",
+                                "filename": safe_hf_name,
+                                "reason": redact_local_paths_and_secrets(status_msg).text,
+                                "supported_formats": (
+                                    ["KiCad 6+ 原理圖 (.kicad_sch)", "KiCad S-Expression 網表 (.net)"]
+                                    if is_sch_empty
+                                    else ["KiCad S-Expression 網表 (.net)", "結構化網表 JSON (netlist.json)"]
+                                ),
+                                "follow_up_question": "請上傳非空白且包含有效元件／網路拓撲的 KiCad 檔案。",
+                            },
+                        )
                     if classified["warning"]:
-                        hw_format_warns.append(classified["warning"])
+                        hw_format_warns.append(redact_local_paths_and_secrets(classified["warning"]).text)
                     if classified["follow_up"] is not None and classified["follow_up"].id not in seen_fq_ids:
                         seen_fq_ids.add(classified["follow_up"].id)
                         hw_follow_ups.append(classified["follow_up"].model_dump())
 
+                safe_status_msg = redact_local_paths_and_secrets(status_msg).text
                 incoming_hw.append(
                     {
-                        "name": hf.name,
+                        "name": safe_hf_name,
+                        "file_identity": file_id,
                         "kind": eff_kind,
                         "content": clean_content,
                         "parse_status": p_status,
                         "provenance": prov,
                     }
                 )
+                hw_status_merge_keys.append((str(eff_kind).strip().lower(), file_id))
                 hw_file_statuses.append(
                     {
-                        "name": hf.name,
+                        "name": safe_hf_name,
                         "kind": eff_kind,
                         "parse_status": p_status,
-                        "message": status_msg,
+                        "message": safe_status_msg,
                     }
                 )
 
@@ -648,7 +934,7 @@ def build_projects_router(store: ProjectStore) -> APIRouter:
             has_new_wf_attempt = True
             parsed_wf, parse_warns = parse_waveform_csv(
                 payload.waveform_csv,
-                filename=payload.waveform_filename,
+                filename=safe_wf_filename,
                 vdd_v=vdd_v,
                 i2c_spec_limit_ns=spec_limit_ns,
             )
@@ -658,13 +944,13 @@ def build_projects_router(store: ProjectStore) -> APIRouter:
                     detail={
                         "code": "UNPARSABLE_WAVEFORM_CSV",
                         "parse_status": "unparsed",
-                        "filename": payload.waveform_filename,
-                        "reason": "; ".join(parse_warns) or "上傳的 CSV 無法解析為有效類比取樣波形。",
+                        "filename": safe_wf_filename,
+                        "reason": redact_local_paths_and_secrets("; ".join(parse_warns) or "上傳的 CSV 無法解析為有效類比取樣波形。").text,
                         "supported_formats": ["3 欄類比示波器 CSV (.csv)"],
                         "follow_up_question": "請以 multipart 上傳包含至少 10 列數值取樣的 3 欄類比示波器 CSV。",
                     },
                 )
-            new_wf_warns = list(parse_warns)
+            new_wf_warns = [redact_local_paths_and_secrets(w).text for w in parse_warns]
             refreshed_csv = refresh_waveform_i2c_badges(
                 parsed_wf,
                 vdd_v=vdd_v,
@@ -672,19 +958,19 @@ def build_projects_router(store: ProjectStore) -> APIRouter:
                 domain_hint=project_domain_hint,
             )
             new_wf_dict = refreshed_csv.model_dump(exclude_none=True)
-        elif payload.waveform_summary is not None:
+        elif sanitized_wf_summary is not None:
             has_new_wf_attempt = True
             wf_check = analyze_waveform_metrics(
-                payload.waveform_summary,
+                sanitized_wf_summary,
                 vdd_v=vdd_v,
                 domain_hint=project_domain_hint,
             )
-            new_wf_warns = list(wf_check.get("warnings", []))
+            new_wf_warns = [redact_local_paths_and_secrets(w).text for w in wf_check.get("warnings", [])]
             if wf_check.get("has_waveform"):
-                if _waveform_has_raw_samples(payload.waveform_summary):
+                if _waveform_has_raw_samples(sanitized_wf_summary):
                     # Sampled waveform_summary: recompute UM10204 badges server-side (samples remain intact)
                     refreshed_summary = refresh_waveform_i2c_badges(
-                        payload.waveform_summary,
+                        sanitized_wf_summary,
                         vdd_v=vdd_v,
                         i2c_spec_limit_ns=spec_limit_ns,
                         domain_hint=project_domain_hint,
@@ -692,7 +978,7 @@ def build_projects_router(store: ProjectStore) -> APIRouter:
                     new_wf_dict = refreshed_summary.model_dump(exclude_none=True)
                 else:
                     # Sample-less summary: keep original summary metrics intact for /analyze while GET /waveform computes honest warn badges dynamically
-                    new_wf_dict = payload.waveform_summary.model_dump(exclude_none=True)
+                    new_wf_dict = sanitized_wf_summary.model_dump(exclude_none=True)
 
         merge_status_overrides: dict[tuple[str, str], str] = {}
 
@@ -803,11 +1089,10 @@ def build_projects_router(store: ProjectStore) -> APIRouter:
             "warnings": list(updated.get("waveform_warnings", [])) + list(updated.get("hardware_warnings", [])),
         }
         if hw_file_statuses:
-            for st in hw_file_statuses:
-                k = (str(st.get("kind", "")).strip().lower(), str(st.get("name", "")).strip().lower())
-                if k in merge_status_overrides:
+            for st, mk in zip(hw_file_statuses, hw_status_merge_keys):
+                if mk in merge_status_overrides:
                     st["parse_status"] = "unparsed"
-                    st["message"] = merge_status_overrides[k]
+                    st["message"] = merge_status_overrides[mk]
             resp_payload["hardware_file_statuses"] = hw_file_statuses
         return resp_payload
 

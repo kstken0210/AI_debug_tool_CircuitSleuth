@@ -98,8 +98,23 @@ def parse_capacitance_farad(raw: str) -> float | None:
     return None
 
 
+_SI_POWERS: dict[str, int] = {
+    "p": -12,
+    "n": -9,
+    "u": -6,
+    "µ": -6,
+    "μ": -6,
+    "m": -3,
+    "": 0,
+    "k": 3,
+    "K": 3,
+    "M": 6,
+    "G": 9,
+}
+
+
 def parse_voltage_v(raw: str) -> float | None:
-    """Parse voltage strings like '3.3V', '3V3', '5.0 V' -> volts."""
+    """Parse voltage strings like '3.3V', '3V3', '5.0 V', '3300mV' -> volts (decimal-exact exponent scaling)."""
     text = raw.strip()
     if not text:
         return None
@@ -109,13 +124,15 @@ def parse_voltage_v(raw: str) -> float | None:
         return val if math.isfinite(val) else None
     m_std = _STD_VALUE_RE.fullmatch(text)
     if m_std:
-        num = float(m_std.group(1))
         prefix = m_std.group(2) or ""
         unit = (m_std.group(3) or "").lower()
         if unit != "v":
             return None
-        mult = _SI_MULTIPLIERS.get(prefix, 1.0)
-        val = num * mult
+        norm_prefix = prefix.lower() if prefix in ("P", "N", "U") else prefix
+        if norm_prefix not in _SI_POWERS:
+            return None
+        # Apply base-10 SI exponent directly before binary float conversion so e.g. 3300mV == 3.3 (no 3.3000000000000003 tail).
+        val = float(f"{m_std.group(1)}e{_SI_POWERS[norm_prefix]}")
         return val if math.isfinite(val) else None
     return None
 

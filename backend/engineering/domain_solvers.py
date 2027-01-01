@@ -106,7 +106,8 @@ def solve_pinmap_zone_b(
 
     ev_circuit: str | None = None
     has_bom_only = bool(circuit_info.get("has_bom") and not circuit_info["has_netlist"])
-    if circuit_info["has_netlist"] or wired_bad or has_bom_only:
+    has_sch_only = bool(circuit_info.get("has_kicad_sch") and not circuit_info["has_netlist"])
+    if circuit_info["has_netlist"] or wired_bad or has_bom_only or has_sch_only:
         ev_circuit = ledger.add(
             category="confirmed_fact",
             source_type="circuit",
@@ -116,9 +117,13 @@ def solve_pinmap_zone_b(
                 f"硬體網表確認輸出負載接至 {wired_bad[0]['pin']}（網路 {wired_bad[0]['net']}）。"
                 if wired_bad
                 else (
-                    f"已匯入嘉立創／EasyEDA BOM（{circuit_info['source_name']}，共 {circuit_info.get('bom_designator_count', 0)} 個位號；不含接線拓撲）。"
+                    f"已匯入嘉立創／EasyEDA／KiCad BOM（{circuit_info['source_name']}，共 {circuit_info.get('bom_designator_count', 0)} 個位號；不含接線拓撲）。"
                     if has_bom_only
-                    else "已解析硬體網表腳位連接。"
+                    else (
+                        f"已解析 KiCad 原理圖（{circuit_info['source_name']}，共 {circuit_info.get('kicad_sch_component_count', 0)} 個元件；不含腳位對網路連線拓撲）。"
+                        if has_sch_only
+                        else "已解析硬體網表腳位連接。"
+                    )
                 )
             ),
         )
@@ -241,11 +246,12 @@ def solve_can_zone_c(
     has_can_topology = bool(circuit_info.get("has_can_topology") or terms)
     has_any_netlist = bool(circuit_info.get("has_netlist"))
     has_bom_only = bool(circuit_info.get("has_bom") and not has_any_netlist)
+    has_sch_only = bool(circuit_info.get("has_kicad_sch") and not has_any_netlist)
     ev_cir = ledger.add(
-        category="confirmed_fact" if (has_can_topology or has_any_netlist or has_bom_only) else "unknown",
+        category="confirmed_fact" if (has_can_topology or has_any_netlist or has_bom_only or has_sch_only) else "unknown",
         source_type="circuit",
         location=circuit_info["source_name"],
-        source_tier="project_source" if (has_can_topology or has_any_netlist or has_bom_only) else "user_report",
+        source_tier="project_source" if (has_can_topology or has_any_netlist or has_bom_only or has_sch_only) else "user_report",
         summary=(
             f"CAN 終端電阻等效阻抗 {req_ohm:.1f} Ω（共 {len(terms)} 顆）。"
             if req_ohm is not None
@@ -256,9 +262,13 @@ def solve_can_zone_c(
                     f"已解析硬體網表 {circuit_info['source_name']}（未包含 CANH/CANL 終端拓撲，仍待補齊 CAN 接線或斷電量測）。"
                     if has_any_netlist
                     else (
-                        f"已匯入嘉立創／EasyEDA BOM（{circuit_info['source_name']}），但尚缺 CAN 終端接線拓撲。"
+                        f"已匯入嘉立創／EasyEDA／KiCad BOM（{circuit_info['source_name']}），但尚缺 CAN 終端接線拓撲。"
                         if has_bom_only
-                        else "尚未收到 CAN 匯流排終端拓撲或斷電量測電阻值。"
+                        else (
+                            f"已解析 KiCad 原理圖（{circuit_info['source_name']}，共 {circuit_info.get('kicad_sch_component_count', 0)} 個元件），但尚缺 CAN 終端腳位對網路連線拓撲。"
+                            if has_sch_only
+                            else "尚未收到 CAN 匯流排終端拓撲或斷電量測電阻值。"
+                        )
                     )
                 )
             )
@@ -343,12 +353,12 @@ def solve_can_zone_c(
             recommended_calc="can",
         )
     )
-    has_l2 = has_layer2 if has_layer2 is not None else bool(has_can_topology or has_any_netlist or circuit_info.get("has_bom"))
+    has_l2 = has_layer2 if has_layer2 is not None else bool(has_can_topology or has_any_netlist or circuit_info.get("has_bom") or circuit_info.get("has_kicad_sch"))
     _add_layer2_user_evidence(
         ledger,
         qa_answers=qa_answers,
         manual_measurements=manual_measurements,
-        missing_topology_note="已同步納入硬體檔案" if (has_can_topology or has_any_netlist or has_bom_only) else "尚未確認 CAN 終端接線網表拓撲",
+        missing_topology_note="已同步納入硬體檔案" if (has_can_topology or has_any_netlist or has_bom_only or has_sch_only) else "尚未確認 CAN 終端接線網表拓撲",
     )
     layer = 3 if has_wf else (2 if has_l2 else 1)
     bitrate_txt = f"{bitrate} kbps" if bitrate is not None else "CAN"
@@ -412,7 +422,7 @@ def solve_mosfet_zone_d(
     known_logic_level = ("AO3400A", "IRL540", "IRLZ44N", "2N7002")
     is_non_logic_level = bool(part and "IRF540" in part)
     is_known_logic_level = bool(part and any(k in part for k in known_logic_level))
-    has_l2 = has_layer2 if has_layer2 is not None else bool(circuit_info.get("mosfet_part") or circuit_info.get("has_bom"))
+    has_l2 = has_layer2 if has_layer2 is not None else bool(circuit_info.get("mosfet_part") or circuit_info.get("has_bom") or circuit_info.get("has_kicad_sch"))
     has_wf = bool(waveform_info.get("has_waveform"))
 
     # Clearly label example conduction loss as a hypothetical reference scenario (not a measured lab value!)
@@ -457,13 +467,21 @@ def solve_mosfet_zone_d(
             source_type="circuit",
             location=circuit_info["source_name"],
             source_tier="project_source",
-            summary=f"已匯入嘉立創／EasyEDA BOM（{circuit_info['source_name']}，共 {circuit_info.get('bom_designator_count', 0)} 個位號；不含接線拓撲）。",
+            summary=f"已匯入嘉立創／EasyEDA／KiCad BOM（{circuit_info['source_name']}，共 {circuit_info.get('bom_designator_count', 0)} 個位號；不含接線拓撲）。",
+        )
+    elif circuit_info.get("has_kicad_sch"):
+        ev_cir = ledger.add(
+            category="confirmed_fact",
+            source_type="circuit",
+            location=circuit_info["source_name"],
+            source_tier="project_source",
+            summary=f"已解析 KiCad 原理圖（{circuit_info['source_name']}，共 {circuit_info.get('kicad_sch_component_count', 0)} 個元件；不含腳位對網路連線拓撲）。",
         )
     _add_layer2_user_evidence(
         ledger,
         qa_answers=qa_answers,
         manual_measurements=manual_measurements,
-        missing_topology_note="已同步納入硬體檔案" if (circuit_info.get("has_netlist") or circuit_info.get("has_bom")) else "尚未提供 MOSFET 網表與實測 V_GS/V_DS",
+        missing_topology_note="已同步納入硬體檔案" if (circuit_info.get("has_netlist") or circuit_info.get("has_bom") or circuit_info.get("has_kicad_sch")) else "尚未提供 MOSFET 網表與實測 V_GS/V_DS",
     )
     ev_wf: str | None = None
     if has_wf:
@@ -582,7 +600,16 @@ def solve_generic_case(
             source_type="circuit",
             location=circuit_info["source_name"],
             source_tier="project_source",
-            summary=f"已匯入嘉立創／EasyEDA BOM（{circuit_info['source_name']}，共 {circuit_info.get('bom_designator_count', 0)} 個位號；僅供元件規格參考，不含接線拓撲）。",
+            summary=f"已匯入嘉立創／EasyEDA／KiCad BOM（{circuit_info['source_name']}，共 {circuit_info.get('bom_designator_count', 0)} 個位號；僅供元件規格參考，不含接線拓撲）。",
+        )
+    ev_sch: str | None = None
+    if circuit_info.get("has_kicad_sch") and not circuit_info.get("has_netlist"):
+        ev_sch = ledger.add(
+            category="confirmed_fact",
+            source_type="circuit",
+            location=circuit_info["source_name"],
+            source_tier="project_source",
+            summary=f"已解析 KiCad 原理圖（{circuit_info['source_name']}，共 {circuit_info.get('kicad_sch_component_count', 0)} 個元件；僅供元件清單與標籤參考，不含腳位對網路連線拓撲）。",
         )
     ev_net: str | None = None
     if circuit_info["has_netlist"]:
@@ -593,12 +620,12 @@ def solve_generic_case(
             source_tier="project_source",
             summary=f"已解析硬體網表 {circuit_info['source_name']}（尚未匹配特定 I2C/CAN/MOSFET 匯流排拓撲）。",
         )
-    has_l2 = has_layer2 if has_layer2 is not None else bool(circuit_info["has_netlist"] or circuit_info.get("has_bom"))
+    has_l2 = has_layer2 if has_layer2 is not None else bool(circuit_info["has_netlist"] or circuit_info.get("has_bom") or circuit_info.get("has_kicad_sch"))
     ev_qa = _add_layer2_user_evidence(
         ledger,
         qa_answers=qa_answers,
         manual_measurements=manual_measurements,
-        missing_topology_note="已同步納入硬體檔案" if (circuit_info["has_netlist"] or circuit_info.get("has_bom")) else "尚缺完整接線網表",
+        missing_topology_note="已同步納入硬體檔案" if (circuit_info["has_netlist"] or circuit_info.get("has_bom") or circuit_info.get("has_kicad_sch")) else "尚缺完整接線網表",
     )
     layer = 3 if waveform_info.get("has_waveform") else (2 if has_l2 else 1)
     return {
@@ -614,7 +641,7 @@ def solve_generic_case(
                 label="一般硬體除錯證據盤點",
                 status="PENDING",
                 detail="尚需補齊目標匯流排（I2C/SPI/CAN/電源）之接線 Netlist 與量測數據以進行跨層驗證。",
-                evidence_ids=[eid for eid in (ev_code, ev_net, ev_bom, ev_qa) if eid],
+                evidence_ids=[eid for eid in (ev_code, ev_net, ev_bom, ev_sch, ev_qa) if eid],
             )
         ],
         "diagnosis_summary": "已完成初步掃描，但目前缺乏足夠的硬體拓撲與量測波形；請補充 Netlist、萬用表供電軌電壓與示波器 CSV。",

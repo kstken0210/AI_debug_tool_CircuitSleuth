@@ -56,12 +56,14 @@ def can_authorize_pullup_modification(
     if onboard_pullup_confirmed != "no":
         return False
 
-    # Require explicit VDD, zero pin-net/BOM/QA/over-voltage conflicts, complete SDA+SCL pull-up topology, and confirmed populated+ohm state on BOTH lines
+    # Require explicit VDD, zero pin-net/rail-voltage/BOM/QA/over-voltage conflicts, complete SDA+SCL pull-up topology, and confirmed populated+ohm state on BOTH lines
     has_verified_topology = bool(
         circuit_info.get("has_netlist")
         and circuit_info.get("vcc_explicit") is True
         and not circuit_info.get("has_pin_net_conflict", False)
+        and not circuit_info.get("has_pullup_rail_voltage_conflict", False)
         and not circuit_info.get("has_bom_netlist_conflict", False)
+        and not circuit_info.get("has_kicad_sch_netlist_conflict", False)
         and not circuit_info.get("has_qa_netlist_conflict", False)
         and not circuit_info.get("has_esp32_gpio_overvoltage", False)
         and circuit_info.get("has_i2c_pullup_topology")
@@ -73,26 +75,33 @@ def can_authorize_pullup_modification(
         return False
 
     vcc_v = float(circuit_info.get("vcc_v") or 3.3)
+    sda_rail_vs = [float(v) for v in (circuit_info.get("sda_pullup_rail_voltages") or []) if isinstance(v, (int, float)) and v > 0]
+    scl_rail_vs = [float(v) for v in (circuit_info.get("scl_pullup_rail_voltages") or []) if isinstance(v, (int, float)) and v > 0]
+    max_effective_v = max([vcc_v, *sda_rail_vs, *scl_rail_vs])
 
     # Check unrounded existing sink current strictly (never allow 3.002 mA rounded to 3.00 mA!)
     existing_exact = circuit_info.get("pullup_sink_ma_exact")
     if existing_exact is None and isinstance(circuit_info.get("pullup_ohm"), (int, float)):
-        existing_exact = calc_i2c_sink_current_ma(vcc_v, float(circuit_info["pullup_ohm"]))
+        existing_exact = calc_i2c_sink_current_ma(max_effective_v, float(circuit_info["pullup_ohm"]))
     if isinstance(existing_exact, (int, float)) and existing_exact > I2C_MAX_SINK_MA:
         return False
 
     # Check conservative post-modification sink current on BOTH SDA and SCL lines:
     # must remain <= 3.0 mA BOTH when replacing a resistor AND when enabling/paralleling a 4.7 kOhm branch
     # alongside any already-populated pull-up (handles partially-populated jumper/onboard topologies safely).
-    if calc_i2c_sink_current_ma(vcc_v, 4700.0) > I2C_MAX_SINK_MA:
+    if calc_i2c_sink_current_ma(max_effective_v, 4700.0) > I2C_MAX_SINK_MA:
         return False
-    for line_ohms in (circuit_info.get("sda_pullup_ohms") or [], circuit_info.get("scl_pullup_ohms") or []):
+    for line_ohms, line_rail_vs in (
+        (circuit_info.get("sda_pullup_ohms") or [], sda_rail_vs),
+        (circuit_info.get("scl_pullup_ohms") or [], scl_rail_vs),
+    ):
         valid = sorted(float(r) for r in line_ohms if isinstance(r, (int, float)) and r > 0)
         if not valid:
             continue
+        line_v = max([vcc_v, *line_rail_vs])
         for candidate_group in (valid[:-1] + [4700.0], valid + [4700.0]):
             post_eq = _parallel_ohm(candidate_group)
-            if post_eq is None or calc_i2c_sink_current_ma(vcc_v, post_eq) > I2C_MAX_SINK_MA:
+            if post_eq is None or calc_i2c_sink_current_ma(line_v, post_eq) > I2C_MAX_SINK_MA:
                 return False
 
     return True
@@ -155,6 +164,7 @@ def _evaluate_i2c_state(
 
     # Layer 2 evidence (shared single source of truth with /evidence when has_layer2 is provided)
     has_bom = bool(circuit_info.get("has_bom"))
+    has_kicad_sch = bool(circuit_info.get("has_kicad_sch"))
     has_qa = bool(qa_answers and any(str(v).strip() for v in qa_answers.values()))
     valid_manual_meas = filter_valid_manual_measurements(manual_measurements)
     effective_l2 = (
@@ -163,6 +173,7 @@ def _evaluate_i2c_state(
         else bool(
             circuit_info["has_netlist"]
             or has_bom
+            or has_kicad_sch
             or circuit_info["sensor_expected_i2c_addr"]
             or circuit_info["pullup_ohm"] is not None
             or circuit_info["pullup_populated"] is False
@@ -178,14 +189,20 @@ def _evaluate_i2c_state(
         sdo_src = circuit_info.get("sdo_source")
         pullup_src = circuit_info.get("pullup_source")
         cap_src = circuit_info.get("bus_cap_source")
-        is_circuit_file = bool(circuit_info["has_netlist"] or has_bom)
+        is_circuit_file = bool(circuit_info["has_netlist"] or has_bom or has_kicad_sch)
 
         circuit_parts: list[str] = []
         qa_fact_parts: list[str] = []
         if has_bom:
             bom_names = ", ".join(circuit_info.get("bom_source_names") or [])
             circuit_parts.append(
-                f"已匯入嘉立創／EasyEDA BOM（{bom_names or circuit_info['source_name']}，共 {circuit_info.get('bom_designator_count', 0)} 個位號；僅提供元件規格參考，不含接線拓撲）"
+                f"已匯入嘉立創／EasyEDA／KiCad BOM（{bom_names or circuit_info['source_name']}，共 {circuit_info.get('bom_designator_count', 0)} 個位號；僅提供元件規格參考，不含接線拓撲）"
+            )
+        if has_kicad_sch:
+            sch_names = ", ".join(circuit_info.get("kicad_sch_source_names") or [])
+            lbl_cnt = len(circuit_info.get("kicad_sch_net_labels") or [])
+            circuit_parts.append(
+                f"已解析 KiCad 原理圖（{sch_names or circuit_info['source_name']}，共 {circuit_info.get('kicad_sch_component_count', 0)} 個元件、{lbl_cnt} 個網路標籤；僅提供元件清單與標籤參考，不含腳位對網路連線拓撲）"
             )
         if circuit_info.get("sdo_connection"):
             addr_note = f" (預期地址 {circuit_info['sensor_expected_i2c_addr']})" if circuit_info.get("sensor_expected_i2c_addr") else ""
@@ -783,8 +800,13 @@ def _build_i2c_narrative(state: dict[str, Any], code_info: dict[str, Any], circu
                 )
             elif circuit_info.get("has_bom"):
                 summary = (
-                    "【Layer 2 中證據強度】已匯入嘉立創／EasyEDA BOM 元件規格參考（尚未提供接線網表拓撲，無法判定實際 SDO 與上拉接線）；"
-                    "請補傳 netlist.json 與 TP1/TP2 示波器 CSV 完成完整驗證。"
+                    "【Layer 2 中證據強度】已匯入嘉立創／EasyEDA／KiCad BOM 元件規格參考（尚未提供接線網表拓撲，無法判定實際 SDO 與上拉接線）；"
+                    "請補傳 KiCad .net／netlist.json 與 TP1/TP2 示波器 CSV 完成完整驗證。"
+                )
+            elif circuit_info.get("has_kicad_sch"):
+                summary = (
+                    "【Layer 2 中證據強度】已解析 KiCad 原理圖元件清單與網路標籤參考（尚未包含完整腳位對網路連線拓撲，無法單憑原理圖判定實際 SDO 與上拉接線）；"
+                    "請於 KiCad 匯出 .net 網表（或 netlist.json）並補傳 TP1/TP2 示波器 CSV 完成完整驗證。"
                 )
             else:
                 summary = (
