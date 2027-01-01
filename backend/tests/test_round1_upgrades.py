@@ -197,9 +197,9 @@ def test_circuit_graph_partial_truncated_plain_text_and_role3_fixtures() -> None
     [
         ("waveform_file", "trace.vcd", b"$date today $end\n$timescale 1ns $end\n", "text/plain", 415, "unsupported"),
         ("waveform_csv", "renamed_vcd.csv", b"$timescale 1ns $end\n$var wire 1 ! sda $end\n", "text/csv", 415, "unsupported"),
-        ("hardware_file", "board.kicad_sch", b"(kicad_sch (version 20231120))\n", "text/plain", 415, "unsupported"),
+        ("hardware_file", "board.kicad_sch", b"(kicad_sch (version 20231120))\n", "text/plain", 422, "unparsed"),
         ("hardware_file", "board.kicad_pcb", b"(kicad_pcb (version 20231120))\n", "text/plain", 415, "unsupported"),
-        ("hardware_file", "board.net", b"(export (version D))\n", "text/plain", 415, "unsupported"),
+        ("hardware_file", "board.net", b"(export (version D))\n", "text/plain", 422, "unparsed"),
         ("hardware_file", "bme280.pdf", b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n", "application/pdf", 415, "unsupported"),
         ("netlist_file", "disguised.json", b"%PDF-1.7\n\x00\xff", "application/json", 415, "unsupported"),
         ("waveform_file", "corrupt_utf8.csv", b"time,sda,scl\n0,\xff\xfe,3.3\n", "text/csv", 422, "unparsed"),
@@ -262,12 +262,13 @@ def test_json_upload_guards_block_vcd_lossy_decode_and_honestly_flag_unsupported
     r_nl_fffd = client.post(f"/api/projects/{pid}/evidence", json={"netlist_json": '{"note": "\ufffd"}'})
     assert r_nl_fffd.status_code == 422
 
-    # JSON hardware_files with KiCad .net & lossy PDF text -> explicitly flagged unsupported/unparsed, NO layer elevation, PENDING physics
+    # JSON hardware_files with empty KiCad .net, unsupported .kicad_pcb, & lossy PDF text -> explicitly flagged unparsed/unsupported, NO layer elevation, PENDING physics
     r_hw = client.post(
         f"/api/projects/{pid}/evidence",
         json={
             "hardware_files": [
                 {"name": "fault_board.net", "kind": "netlist", "content": "(export (version D))"},
+                {"name": "fault_board.kicad_pcb", "kind": "kicad_pcb", "content": "(kicad_pcb (version 20231120))"},
                 {"name": "bme280.pdf", "kind": "datasheet", "content": "%PDF-1.7 \ufffd binary"},
             ]
         },
@@ -276,7 +277,8 @@ def test_json_upload_guards_block_vcd_lossy_decode_and_honestly_flag_unsupported
     body = r_hw.json()
     assert body["current_layer"] == 1
     statuses = {s["name"]: s["parse_status"] for s in body["hardware_file_statuses"]}
-    assert statuses["fault_board.net"] == "unsupported"
+    assert statuses["fault_board.net"] == "unparsed"
+    assert statuses["fault_board.kicad_pcb"] == "unsupported"
     assert statuses["bme280.pdf"] == "unparsed"
     # Corrupted / unsupported content MUST NOT be kept for analyzer consumption
     stored_hw = client.app.state.store.get(pid)["hardware_files"]

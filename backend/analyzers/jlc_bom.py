@@ -30,7 +30,21 @@ _DESIGNATOR_HEADERS = frozenset(
     {"designator", "designators", "ref", "refs", "reference", "references", "part reference", "位號", "位号"}
 )
 _VALUE_HEADERS = frozenset(
-    {"comment", "value", "part", "part value", "val", "component", "元件值", "值", "規格", "规格"}
+    {
+        "comment",
+        "value",
+        "part",
+        "part value",
+        "val",
+        "component",
+        "designation",
+        "cmp name",
+        "component name",
+        "元件值",
+        "值",
+        "規格",
+        "规格",
+    }
 )
 _FOOTPRINT_HEADERS = frozenset(
     {"footprint", "package", "encapsulation", "case", "封裝", "封装"}
@@ -94,7 +108,7 @@ def _match_header_indices(header_row: list[str]) -> dict[str, int]:
     return indices
 
 
-def _has_unclosed_csv_quote(text: str) -> bool:
+def _has_unclosed_csv_quote(text: str, delimiter: str = ",") -> bool:
     """Detect unclosed double-quoted CSV fields strictly (Python csv.reader allows EOF-unclosed quotes)."""
     in_quote = False
     at_field_start = True
@@ -114,7 +128,7 @@ def _has_unclosed_csv_quote(text: str) -> bool:
         if ch == '"' and at_field_start:
             in_quote = True
             at_field_start = False
-        elif ch in (",", "\n", "\r"):
+        elif ch in (delimiter, "\n", "\r"):
             at_field_start = True
         else:
             at_field_start = False
@@ -122,24 +136,146 @@ def _has_unclosed_csv_quote(text: str) -> bool:
     return in_quote
 
 
+def _skip_leading_blank_csv_records(cleaned: str) -> tuple[int, bool, set[str]]:
+    """Advance past leading valid all-blank CSV records (including multiline quoted whitespace rows like `" \\r\\n ",` and `"",""`).
+
+    Returns (char_offset_of_first_substantive_or_malformed_record_or_len, exceeded_blank_limit, quoted_preamble_delims).
+    Enforces strict RFC 4180 / `csv.reader(strict=True)` quote syntax on every skipped blank record and records the
+    delimiter used by any skipped quoted blank record (even when the quote is in column 2+ like `;" "` or `,""`),
+    so mismatched quoted preambles NEVER get silently accepted under the opposite header delimiter!
+    """
+    n = len(cleaned)
+    pos = 0
+    blank_records = 0
+    quoted_preamble_delims: set[str] = set()
+    while pos < n:
+        rec_start = pos
+        i = pos
+        in_quote = False
+        saw_quote = False
+        at_field_start = True
+        just_closed_quote = False
+        has_substantive = False
+        syntax_invalid = False
+        rec_delim: str | None = None
+        while i < n:
+            ch = cleaned[i]
+            if in_quote:
+                if ch == '"':
+                    if i + 1 < n and cleaned[i + 1] == '"':
+                        has_substantive = True
+                        i += 2
+                        continue
+                    in_quote = False
+                    just_closed_quote = True
+                    at_field_start = False
+                elif not ch.isspace():
+                    has_substantive = True
+                i += 1
+                continue
+            if ch in ("\r", "\n"):
+                if ch == "\r" and i + 1 < n and cleaned[i + 1] == "\n":
+                    i += 2
+                else:
+                    i += 1
+                break
+            if just_closed_quote:
+                # Under strict CSV syntax, ONLY the active field delimiter (`,` or `;`) or EOL may follow a closing `"`!
+                if ch in (",", ";"):
+                    if rec_delim is not None and rec_delim != ch:
+                        syntax_invalid = True
+                        break
+                    rec_delim = ch
+                    just_closed_quote = False
+                    at_field_start = True
+                    i += 1
+                    continue
+                syntax_invalid = True
+                break
+            if ch == '"' and at_field_start:
+                in_quote = True
+                saw_quote = True
+                at_field_start = False
+            elif ch in (",", ";"):
+                if rec_delim is not None and rec_delim != ch:
+                    syntax_invalid = True
+                    break
+                rec_delim = ch
+                at_field_start = True
+            elif not ch.isspace():
+                has_substantive = True
+                at_field_start = False
+            else:
+                # Leading unquoted space disqualifies a subsequent `"` from opening a quoted field (matches strict csv.reader!)
+                at_field_start = False
+            i += 1
+        if in_quote or has_substantive or syntax_invalid:
+            return rec_start, False, quoted_preamble_delims
+        if saw_quote and rec_delim is not None:
+            quoted_preamble_delims.add(rec_delim)
+        blank_records += 1
+        pos = i
+        if blank_records >= MAX_BOM_ROWS:
+            return pos, pos < n, quoted_preamble_delims
+    return n, False, quoted_preamble_delims
+
+
+def _locate_bom_header_and_delimiter(cleaned: str) -> tuple[str | None, int, bool, bool]:
+    """Single source of truth locating the first substantive logical CSV BOM header record and its UNIQUE delimiter (',' or ';').
+
+    Returns (delimiter_or_None, header_char_offset, is_ambiguous, exceeded_blank_limit).
+    Checks header-record ambiguity across BOTH `,` and `;` BEFORE full-file unclosed-quote rejection so an ambiguous
+    dual-delimiter header with a broken quote in the body NEVER silently falls back to the other delimiter!
+    """
+    header_offset, exceeded_blank_limit, quoted_preamble_delims = _skip_leading_blank_csv_records(cleaned)
+    if exceeded_blank_limit or header_offset >= len(cleaned):
+        return None, -1, False, exceeded_blank_limit
+
+    body = cleaned[header_offset:]
+    matched: list[str] = []
+    for delim in (",", ";"):
+        try:
+            reader = csv.reader(io.StringIO(body, newline=""), delimiter=delim, strict=True)
+            row = next(reader, None)
+        except csv.Error:
+            continue
+        if row and len(row) <= MAX_BOM_COLS:
+            cols = _match_header_indices(row)
+            if "designator" in cols and "value" in cols:
+                matched.append(delim)
+
+    if len(matched) > 1:
+        return None, header_offset, True, False
+    if len(matched) == 1:
+        unique_delim = matched[0]
+        if _has_unclosed_csv_quote(cleaned, unique_delim):
+            return None, header_offset, False, False
+        # Reject any skipped quoted blank preamble whose delimiter contradicts the header's selected delimiter
+        # (catches column-2+ quotes like `;" "` before `,` header or `,""` before `;` header while keeping unquoted `,,` + `;` valid!)
+        if any(d != unique_delim for d in quoted_preamble_delims):
+            return None, header_offset, False, False
+        # Validate every skipped leading preamble record under the header's selected delimiter (strict RFC 4180 parity with `main`)!
+        if header_offset > 0:
+            try:
+                for _pre_row in csv.reader(
+                    io.StringIO(cleaned[:header_offset], newline=""),
+                    delimiter=unique_delim,
+                    strict=True,
+                ):
+                    pass
+            except csv.Error:
+                return None, header_offset, False, False
+        return unique_delim, header_offset, False, False
+    return None, header_offset, False, False
+
+
 def looks_like_bom_csv(text: str) -> bool:
-    """Return True iff the first non-empty CSV row contains recognized Designator + Value/Comment headers."""
+    """Return True iff the first substantive logical CSV record uniquely matches Designator + Value/Comment headers without unclosed quotes."""
     if not text or "\x00" in text or "\ufffd" in text:
         return False
     cleaned = text.lstrip("\ufeff")
-    if _has_unclosed_csv_quote(cleaned):
-        return False
-    try:
-        reader = csv.reader(io.StringIO(cleaned), strict=True)
-        for row in reader:
-            if any(cell.strip() for cell in row):
-                if len(row) > MAX_BOM_COLS:
-                    return False
-                cols = _match_header_indices(row)
-                return "designator" in cols and "value" in cols
-    except csv.Error:
-        return False
-    return False
+    delim, header_offset, is_ambiguous, exceeded_blank_limit = _locate_bom_header_and_delimiter(cleaned)
+    return (not is_ambiguous) and (not exceeded_blank_limit) and (delim is not None) and (header_offset >= 0)
 
 
 def _parse_populated_columns(
@@ -235,7 +371,8 @@ def parse_jlc_bom_csv(
         )
 
     cleaned = text.lstrip("\ufeff")
-    if _has_unclosed_csv_quote(cleaned):
+    detected_delim, header_offset, is_ambiguous, exceeded_blank_limit = _locate_bom_header_and_delimiter(cleaned)
+    if is_ambiguous:
         return {
             "valid": False,
             "source_name": filename,
@@ -244,10 +381,46 @@ def parse_jlc_bom_csv(
             "row_count": 0,
             "designator_count": 0,
             "duplicate_conflicts": [],
-            "warnings": [f"BOM 檔案 {filename} 含未閉合的 CSV 引號，已標記為 unparsed 並拒絕解析。"],
+            "warnings": [f"BOM 檔案 {filename} 表頭同時符合逗號與分號分隔格式（格式歧義），已標記為 unparsed 並拒絕解析。"],
         }
+    if exceeded_blank_limit:
+        return {
+            "valid": False,
+            "source_name": filename,
+            "provenance": provenance,
+            "entries": {},
+            "row_count": 0,
+            "designator_count": 0,
+            "duplicate_conflicts": [],
+            "warnings": [f"BOM 檔案 {filename} 前導空白列超過上限（{MAX_BOM_ROWS} 列），已標記為 unparsed 並拒絕解析。"],
+        }
+    if detected_delim is None or header_offset < 0:
+        # Distinguish unclosed quotes vs missing headers cleanly without ever silently falling back to a wrong delimiter!
+        if _has_unclosed_csv_quote(cleaned, ",") or _has_unclosed_csv_quote(cleaned, ";"):
+            return {
+                "valid": False,
+                "source_name": filename,
+                "provenance": provenance,
+                "entries": {},
+                "row_count": 0,
+                "designator_count": 0,
+                "duplicate_conflicts": [],
+                "warnings": [f"BOM 檔案 {filename} 含未閉合的 CSV 引號，已標記為 unparsed 並拒絕解析。"],
+            }
+        return {
+            "valid": False,
+            "source_name": filename,
+            "provenance": provenance,
+            "entries": {},
+            "row_count": 0,
+            "designator_count": 0,
+            "duplicate_conflicts": [],
+            "warnings": [f"BOM 檔案 {filename} 缺少可辨識的 Designator／Comment(Value) 表頭，已標記為 unparsed。"],
+        }
+    delim = detected_delim
+    body_from_header = cleaned[header_offset:]
     try:
-        reader = csv.reader(io.StringIO(cleaned), strict=True)
+        reader = csv.reader(io.StringIO(body_from_header, newline=""), delimiter=delim, strict=True)
         header: list[str] | None = None
         cols: dict[str, int] = {}
         entries: dict[str, dict[str, Any]] = {}
@@ -485,8 +658,9 @@ def evaluate_bom_against_netlist(
     netlist_components: list[dict[str, Any]],
     pullup_refs: set[str],
     bom_info: dict[str, Any],
+    source_label: str = "BOM",
 ) -> dict[str, Any]:
-    """Compare parsed BOM entries against original netlist components (STRICT read-only; NEVER unlocks safety gates).
+    """Compare parsed BOM/schematic entries against original netlist components (STRICT read-only; NEVER unlocks safety gates).
 
     Returns informational `bom_enrichment` side-metadata plus `has_bom_netlist_conflict` & conflict descriptions.
     """
@@ -497,11 +671,11 @@ def evaluate_bom_against_netlist(
     if not bom_entries:
         return {"bom_enrichment": enrichment, "has_bom_netlist_conflict": False, "conflicts": conflicts}
 
-    # Any duplicate BOM contradiction on a pull-up ref blocks authorization even before component loop
+    # Any duplicate contradiction on a pull-up ref blocks authorization even before component loop
     for ref_u in sorted(pullup_refs):
         be = bom_entries.get(ref_u)
         if be and be.get("has_duplicate_conflict"):
-            conflicts.append(f"上拉電阻 {ref_u} 在 BOM 內含重複矛盾列，已封鎖硬體上拉修改授權")
+            conflicts.append(f"上拉電阻 {ref_u} 在 {source_label} 內含重複矛盾列，已封鎖硬體上拉修改授權")
 
     for comp in netlist_components:
         if not isinstance(comp, dict):
@@ -522,19 +696,22 @@ def evaluate_bom_against_netlist(
         }
 
         if be.get("has_duplicate_conflict"):
-            conflicts.append(f"元件 {ref_u} 在 BOM 出現重複且矛盾的規格／貼片狀態")
+            conflicts.append(f"元件 {ref_u} 在 {source_label} 出現重複且矛盾的規格／貼片狀態")
 
         part = str(comp.get("part", "")).strip()
         ctype = str(comp.get("type", "")).strip().lower()
         raw_pop = comp.get("populated")
-        # Preserve existing netlist semantics: omitted `populated` means default populated (True)
-        nl_pop = raw_pop if isinstance(raw_pop, bool) else True
+        nl_pop_unknown = bool(comp.get("populated_conflict")) or ("populated" in comp and raw_pop is None)
+        # Preserve existing netlist.json semantics: omitted `populated` key means default populated (True),
+        # while explicit KiCad `populated: None` or `populated_conflict: True` stays unknown!
+        nl_pop: bool | None = None if nl_pop_unknown else (raw_pop if isinstance(raw_pop, bool) else True)
 
-        # Check Populated/DNP contradiction (including omitted netlist populated vs explicit BOM DNP!)
-        if be["populated"] is not None and be["populated"] != nl_pop:
+        if comp.get("populated_conflict"):
+            conflicts.append(f"元件 {ref_u} 在網表本身即含互相矛盾的 Populated／DNP 標記")
+        elif nl_pop is not None and be["populated"] is not None and be["populated"] != nl_pop:
             conflicts.append(
                 f"元件 {ref_u} 貼片狀態衝突：網表為 {'已裝配' if nl_pop else '未裝配(DNP)'}，"
-                f"但 BOM ({be['source_file']}) 標記為 {'已裝配' if be['populated'] else 'DNP/未裝配'}"
+                f"但 {source_label} ({be['source_file']}) 標記為 {'已裝配' if be['populated'] else 'DNP/未裝配'}"
             )
 
         # Check electrical value equivalence using analyzers/units.py
@@ -547,11 +724,11 @@ def evaluate_bom_against_netlist(
             if nl_ohm is not None and bom_ohm is not None:
                 if not math.isclose(nl_ohm, bom_ohm, rel_tol=1e-6, abs_tol=1e-9):
                     conflicts.append(
-                        f"電阻 {ref_u} 阻值衝突：網表為 {part}（{nl_ohm:g} Ω），BOM ({be['source_file']}) 為 {bom_val}（{bom_ohm:g} Ω）"
+                        f"電阻 {ref_u} 阻值衝突：網表為 {part}（{nl_ohm:g} Ω），{source_label} ({be['source_file']}) 為 {bom_val}（{bom_ohm:g} Ω）"
                     )
             elif bom_val and bom_ohm is None and (ref_u in pullup_refs or nl_ohm is not None):
                 conflicts.append(
-                    f"電阻 {ref_u} 在 BOM ({be['source_file']}) 的阻值 '{bom_val}' 無法解析為合法歐姆值"
+                    f"電阻 {ref_u} 在 {source_label} ({be['source_file']}) 的阻值 '{bom_val}' 無法解析為合法歐姆值"
                 )
         elif is_cap:
             nl_cap = parse_capacitance_farad(part) if part else None
@@ -559,10 +736,10 @@ def evaluate_bom_against_netlist(
             if nl_cap is not None and bom_cap is not None:
                 if not math.isclose(nl_cap, bom_cap, rel_tol=1e-6, abs_tol=1e-18):
                     conflicts.append(
-                        f"電容 {ref_u} 容值衝突：網表為 {part}，BOM ({be['source_file']}) 為 {bom_val}"
+                        f"電容 {ref_u} 容值衝突：網表為 {part}，{source_label} ({be['source_file']}) 為 {bom_val}"
                     )
             elif nl_cap is not None and bom_val and bom_cap is None:
-                conflicts.append(f"電容 {ref_u} 在 BOM ({be['source_file']}) 的容值 '{bom_val}' 無法解析")
+                conflicts.append(f"電容 {ref_u} 在 {source_label} ({be['source_file']}) 的容值 '{bom_val}' 無法解析")
 
     # Deduplicate conflict strings deterministically
     unique_conflicts = list(dict.fromkeys(conflicts))
